@@ -1,0 +1,8 @@
+pyTelegramBotAPI
+Flask
+Pillow
+PyMuPDF
+python-pptx
+python-docx
+openpyxl
+gunicorn
