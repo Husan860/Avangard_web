@@ -10,12 +10,14 @@ import shutil
 import socket
 import subprocess
 import threading
+from collections import OrderedDict
 import telebot
 from telebot.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     ReplyKeyboardMarkup,
     KeyboardButton,
+    WebAppInfo,
 )
 from flask import Flask, Response, render_template_string, redirect, url_for, request, jsonify
 from PIL import Image, ImageDraw, ImageFont
@@ -47,24 +49,31 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
+MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "60"))  # Server RAM himoyasi (LRU limit)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
+DECKS_META_FILE = os.path.join(BASE_DIR, "decks_meta.json")
 
 os.makedirs(TMP_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
 
-# ==================== IN-MEMORY CHANNEL STORAGE (NO DISK SLIDE DB) ====================
-# Darslar va slayd rasmlari diskda (slides_db.json / slides_img) saqlanmaydi —
-# faqat CHANNEL_ID maxfiy kanaldan yuklangan postlar RAM xotirada saqlanadi.
-MEM_DECKS = []      # [{"msg_id": int, "title": str, "file_name": str, "doc_type": str, "slides": [{"title": str, "image": str, "caption": str}]}]
-MEM_IMAGES = {}     # key -> bytes (WEBP)
+# ==================== PERSISTENT META + LRU RAM CACHE ====================
+# Dars nomlari va msg_id ro'yxati decks_meta.json da saqlanadi.
+# Server RAM'da faqat oxirgi MAX_RAM_IMAGES ta sahifa ushlab turiladi (LRU),
+# qolgan yuklama foydalanuvchi telefonining IndexedDB keshiga va Canvas GPU'siga o'tkaziladi.
+MEM_DECKS = []              # [{"msg_id": int, "title": str, "file_name": str, "doc_type": str, "caption": str, "slides": [{"title": str, "image": str, "caption": str}]}]
+MEM_IMAGES = OrderedDict()  # key -> bytes (WEBP), LRU tartibida
 mem_lock = threading.Lock()
 state_lock = threading.Lock()
+hydration_lock = threading.Lock()
 user_steps = {}
+
+last_phone_prompt = {}
+phone_prompt_lock = threading.Lock()
 
 
 def get_local_ip() -> str:
@@ -90,9 +99,9 @@ def default_state() -> dict:
     return {
         "next_uid": 1001,
         "red_button_active": False,
-        "users": {},      # str(tg_id) -> {uid, tg_id, name, username, phone, unlocked_decks, quota, blocked, views, last_active, joined_at}
+        "users": {},      # str(tg_id) -> {uid, tg_id, name, username, phone, unlocked_decks: [msg_id...], quota, blocked, views, last_active, joined_at}
         "promos": {},     # CODE -> {code, bonus_lessons, max_uses, used_by, created_at}
-        "deck_views": {}, # str(deck_idx) -> int
+        "deck_views": {}, # str(msg_id) -> int
         "total_views": 0
     }
 
@@ -183,16 +192,67 @@ def verify_access_token(token: str):
     return None
 
 
-def make_deck_link(tg_id: int, deck_idx: int, page: int = 0) -> str:
+def make_deck_link(tg_id: int, msg_id: int, page: int = 0) -> str:
     tok = make_access_token(tg_id)
-    return f"{base_web_url()}/deck/{deck_idx}?page={page}&t={tok}"
+    return f"{base_web_url()}/deck/{msg_id}?page={page}&t={tok}&tg_id={tg_id}"
 
 
-# ==================== IN-MEMORY DECK & IMAGE MANAGEMENT ====================
+# ==================== PERSISTENT META & LRU RAM IMAGE MANAGEMENT ====================
+
+def save_decks_meta_unlocked():
+    """Darslar ro'yxatini (rasm baytlarisiz, yengil JSON ko'rinishida) server diskiga saqlaydi."""
+    meta_list = []
+    for d in MEM_DECKS:
+        meta_list.append({
+            "msg_id": int(d.get("msg_id", 0)),
+            "title": d.get("title", ""),
+            "file_name": d.get("file_name", ""),
+            "doc_type": d.get("doc_type", ""),
+            "caption": d.get("caption", ""),
+            "slides": [
+                {
+                    "title": s.get("title", "Sahifa"),
+                    "image": s.get("image", ""),
+                    "caption": s.get("caption", "")
+                }
+                for s in d.get("slides", [])
+            ]
+        })
+    try:
+        with open(DECKS_META_FILE, "w", encoding="utf-8") as f:
+            json.dump(meta_list, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[save_decks_meta error]: {e}")
+
+
+def load_decks_meta():
+    """Server qayta ishga tushganda saqlangan darslar ro'yxatini yuklaydi."""
+    with mem_lock:
+        if not os.path.exists(DECKS_META_FILE):
+            return
+        try:
+            with open(DECKS_META_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                MEM_DECKS.clear()
+                for item in data:
+                    if isinstance(item, dict) and int(item.get("msg_id", 0)) > 0:
+                        MEM_DECKS.append(item)
+        except Exception as e:
+            print(f"[load_decks_meta error]: {e}")
+
 
 def load_decks() -> list:
     with mem_lock:
         return list(MEM_DECKS)
+
+
+def get_deck_by_msg_id(msg_id: int):
+    with mem_lock:
+        for d in MEM_DECKS:
+            if int(d.get("msg_id", 0)) == int(msg_id):
+                return d
+    return None
 
 
 def put_mem_image(img: Image.Image, key_base: str) -> str:
@@ -207,8 +267,20 @@ def put_mem_image(img: Image.Image, key_base: str) -> str:
     img.save(buf, "WEBP", quality=82, method=4)
     key = f"{key_base}.webp"
     with mem_lock:
+        if key in MEM_IMAGES:
+            MEM_IMAGES.pop(key, None)
         MEM_IMAGES[key] = buf.getvalue()
+        while len(MEM_IMAGES) > MAX_RAM_IMAGES:
+            MEM_IMAGES.popitem(last=False)
     return key
+
+
+def get_mem_image_lru(filename: str):
+    with mem_lock:
+        raw = MEM_IMAGES.get(filename)
+        if raw is not None:
+            MEM_IMAGES.move_to_end(filename)
+        return raw
 
 
 def _drop_deck_images_unlocked(deck: dict):
@@ -218,40 +290,120 @@ def _drop_deck_images_unlocked(deck: dict):
             MEM_IMAGES.pop(img_key, None)
 
 
+def _cleanup_user_unlocked_msg_id(msg_id: int):
+    """O'chirilgan dars msg_id sini foydalanuvchilar ro'yxatidan ham olib tashlaydi."""
+    st = load_state()
+    changed = False
+    for u in st.get("users", {}).values():
+        ul = u.get("unlocked_decks", [])
+        if msg_id in ul:
+            u["unlocked_decks"] = [x for x in ul if x != msg_id]
+            changed = True
+    if str(msg_id) in st.get("deck_views", {}):
+        st["deck_views"].pop(str(msg_id), None)
+        changed = True
+    if changed:
+        save_state(st)
+
+
 def remove_deck_by_msg_id(msg_id: int) -> str:
-    """Kanaldan post o'chirilganda (yoki admin /del_deck bilan o'chirganda) xotiradan darhol o'chiradi."""
+    """Kanaldan post o'chirilganda (yoki /del_deck da) RAM va server ro'yxatidan darhol o'chiradi."""
+    removed_title = ""
     with mem_lock:
         for i, d in enumerate(MEM_DECKS):
             if int(d.get("msg_id", 0)) == int(msg_id):
                 removed = MEM_DECKS.pop(i)
                 _drop_deck_images_unlocked(removed)
-                return removed.get("title", "")
-    return ""
+                removed_title = removed.get("title", "")
+                save_decks_meta_unlocked()
+                break
+    if removed_title:
+        _cleanup_user_unlocked_msg_id(int(msg_id))
+    return removed_title
 
 
-def verify_channel_posts_alive():
+def check_channel_post_exists(msg_id: int):
     """
-    Telegram Bot API forwardMessage / copyMessage + deleteMessage usuli orqali
-    kanaldagi post hali mavjud yoki o'chirilganini tekshiradi.
-    O'chirilgan postlar darhol xotiradan olib tashlanadi.
+    Kanaldagi post hali mavjudligini tekshiradi.
+    Qaytaradi:
+      True  -> post kanalda bor
+      False -> post kanaldan o'chirilgan
+      None  -> tarmoq/API vaqtinchalik xatosi (o'chirmaymiz)
     """
-    if not CHANNEL_ID or not ADMIN_ID:
-        return 0
+    if not CHANNEL_ID or not ADMIN_ID or msg_id <= 0:
+        return None
+    try:
+        copied = bot.copy_message(
+            chat_id=ADMIN_ID,
+            from_chat_id=CHANNEL_ID,
+            message_id=int(msg_id),
+            disable_notification=True
+        )
+        try:
+            bot.delete_message(ADMIN_ID, copied.message_id)
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        err_txt = str(e).lower()
+        if (
+            "message to copy not found" in err_txt
+            or "message_id_invalid" in err_txt
+            or "message not found" in err_txt
+        ):
+            return False
+        return None
+
+
+def verify_channel_posts_alive() -> int:
+    """Kanaldagi barcha saqlangan darslarni tekshirib, o'chirilganlarini olib tashlaydi."""
     decks = load_decks()
     if not decks:
         return 0
-
     removed_cnt = 0
     for d in decks:
         msg_id = int(d.get("msg_id", 0))
-        if msg_id <= 0:
-            continue
+        status = check_channel_post_exists(msg_id)
+        if status is False:
+            if remove_deck_by_msg_id(msg_id):
+                removed_cnt += 1
+    return removed_cnt
+
+
+def hydrate_deck_images_if_needed(msg_id: int) -> bool:
+    """
+    Server restart yoki LRU kesh tozalanishidan keyin kerakli dars rasmlarini
+    kanaldan msg_id orqali qayta yuklaydi. Post kanaldan o'chirilgan bo'lsa False qaytaradi.
+    """
+    deck = get_deck_by_msg_id(msg_id)
+    if deck is None:
+        return False
+
+    slides = deck.get("slides", [])
+    if slides:
+        with mem_lock:
+            all_present = all(s.get("image") in MEM_IMAGES for s in slides)
+        if all_present:
+            return True
+
+    with hydration_lock:
+        deck = get_deck_by_msg_id(msg_id)
+        if deck is None:
+            return False
+        slides = deck.get("slides", [])
+        if slides:
+            with mem_lock:
+                if all(s.get("image") in MEM_IMAGES for s in slides):
+                    return True
+
+        if not CHANNEL_ID or not ADMIN_ID:
+            return False
+
         try:
-            # Xabarni tekshirish uchun admin chatga nusxa olib darhol o'chiramiz (silent)
             copied = bot.copy_message(
                 chat_id=ADMIN_ID,
                 from_chat_id=CHANNEL_ID,
-                message_id=msg_id,
+                message_id=int(msg_id),
                 disable_notification=True
             )
             try:
@@ -260,10 +412,74 @@ def verify_channel_posts_alive():
                 pass
         except Exception as e:
             err_txt = str(e).lower()
-            if "message to copy not found" in err_txt or "message_id_invalid" in err_txt or "message not found" in err_txt:
-                if remove_deck_by_msg_id(msg_id):
-                    removed_cnt += 1
-    return removed_cnt
+            if (
+                "message to copy not found" in err_txt
+                or "message_id_invalid" in err_txt
+                or "message not found" in err_txt
+            ):
+                remove_deck_by_msg_id(msg_id)
+            return False
+
+        raw_caption = (deck.get("caption") or copied.caption or "").strip()
+
+        if copied.photo:
+            file_info = bot.get_file(copied.photo[-1].file_id)
+            data = bot.download_file(file_info.file_path)
+            topic_title, note = parse_topic_meta(raw_caption, deck.get("title") or "Kanal rasmlari")
+            img = Image.open(io.BytesIO(data)).convert("RGB")
+            out = put_mem_image(img, f"p_{msg_id}")
+            pages = [{"title": note or topic_title, "image": out}]
+            add_slides_to_topic(
+                topic_title, pages, msg_id=msg_id,
+                file_name=deck.get("file_name") or topic_title,
+                doc_type="img", raw_caption=raw_caption
+            )
+            return True
+
+        if copied.document:
+            doc_obj = copied.document
+            fname = doc_obj.file_name or deck.get("file_name") or f"file_{msg_id}"
+            ext = os.path.splitext(fname)[1].lower()
+            doc_type = ext.lstrip(".")
+            file_title = clean_topic_name(os.path.splitext(fname)[0])
+
+            file_info = bot.get_file(doc_obj.file_id)
+            raw_bytes = bot.download_file(file_info.file_path)
+            local_doc = os.path.join(TMP_DIR, f"{msg_id}_{fname}")
+            with open(local_doc, "wb") as f:
+                f.write(raw_bytes)
+
+            try:
+                inside_title = extract_topic_from_doc(local_doc, ext)
+                fallback_topic = deck.get("title") or file_title or inside_title or "Yangi dars"
+                topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
+
+                prefix = f"d_{msg_id}"
+                if ext == ".pdf":
+                    pages = process_pdf(local_doc, prefix, topic_title)
+                elif ext == ".pptx":
+                    pages = process_pptx(local_doc, prefix, topic_title)
+                elif ext == ".docx":
+                    pages = process_docx(local_doc, prefix, topic_title)
+                elif ext == ".xlsx":
+                    pages = process_xlsx(local_doc, prefix, topic_title)
+                else:
+                    out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", f"{prefix}_info")
+                    pages = [{"title": fname, "image": out}]
+
+                add_slides_to_topic(
+                    topic_title, pages, msg_id=msg_id,
+                    file_name=fname, doc_type=doc_type, raw_caption=raw_caption
+                )
+                return True
+            finally:
+                try:
+                    if os.path.exists(local_doc):
+                        os.remove(local_doc)
+                except Exception:
+                    pass
+
+        return False
 
 
 def channel_sync_loop():
@@ -510,11 +726,18 @@ def parse_topic_meta(raw_text: str, fallback_topic: str):
     return topic_title, note
 
 
-def add_slides_to_topic(topic_title: str, new_pages: list, msg_id: int = 0, file_name: str = "", doc_type: str = ""):
+def add_slides_to_topic(
+    topic_title: str,
+    new_pages: list,
+    msg_id: int = 0,
+    file_name: str = "",
+    doc_type: str = "",
+    raw_caption: str = ""
+):
     with mem_lock:
         target = None
         for d in MEM_DECKS:
-            if d.get("title", "").strip().lower() == topic_title.strip().lower():
+            if int(d.get("msg_id", 0)) == int(msg_id) or d.get("title", "").strip().lower() == topic_title.strip().lower():
                 target = d
                 break
 
@@ -533,19 +756,26 @@ def add_slides_to_topic(topic_title: str, new_pages: list, msg_id: int = 0, file
                 "title": topic_title,
                 "file_name": file_name or topic_title,
                 "doc_type": doc_type,
+                "caption": raw_caption,
                 "slides": slides_data
             }
             MEM_DECKS.append(target)
         else:
-            # Bir xil mavzu qayta yuklansa, eskisini xotiradan o'chirib yangisiga almashtiradi
+            old_msg_id = int(target.get("msg_id", 0))
             _drop_deck_images_unlocked(target)
             target["msg_id"] = int(msg_id)
+            target["title"] = topic_title
             target["slides"] = slides_data
             if file_name:
                 target["file_name"] = file_name
             if doc_type:
                 target["doc_type"] = doc_type
+            if raw_caption:
+                target["caption"] = raw_caption
+            if old_msg_id and old_msg_id != int(msg_id):
+                _cleanup_user_unlocked_msg_id(old_msg_id)
 
+        save_decks_meta_unlocked()
         return len(target["slides"])
 
 
@@ -695,20 +925,37 @@ def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
     return pages
 
 
-# ==================== FAST SPA WEB INTERFACE WITH WATERMARK ====================
+# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS WATERMARK) ====================
 
 WEB_TEMPLATE = """<!doctype html>
 <html lang="uz">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=3">
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
     body { margin: 0; background: #0f172a; color: #f8fafc; user-select: none; -webkit-user-select: none; }
     .wrap { max-width: 1120px; margin: 0 auto; padding: 16px; }
     h1 { font-size: 21px; margin: 0 0 6px; }
     .sub { color: #94a3b8; font-size: 14px; margin-bottom: 14px; }
+    .action-bar {
+      display: flex; flex-wrap: wrap; align-items: center;
+      justify-content: space-between; gap: 10px; margin-bottom: 14px;
+    }
+    .btn-group { display: flex; flex-wrap: wrap; gap: 8px; }
+    .web-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 9px 14px; border-radius: 10px; border: 1px solid #475569;
+      background: #1e293b; color: #f8fafc; text-decoration: none;
+      font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s;
+    }
+    .web-btn:hover { background: #334155; }
+    .web-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .web-btn.primary:hover { background: #1d4ed8; }
+    .web-btn.success { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .web-btn.success:hover { background: #15803d; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 14px; margin-bottom: 16px; }
     .lesson-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 10px; border-bottom: 1px solid #334155; }
     .lesson-row:last-child { border-bottom: none; }
@@ -730,11 +977,12 @@ WEB_TEMPLATE = """<!doctype html>
     .num-btn.active { background: #16a34a; }
     .slide-stage {
       position: relative;
-      width: 100%; min-height: 240px; border-radius: 12px; overflow: hidden;
+      width: 100%; min-height: 260px; border-radius: 12px; overflow: hidden;
       border: 1px solid #334155; background: #020617;
       display: flex; align-items: center; justify-content: center;
+      touch-action: pan-y;
     }
-    .viewer-img {
+    .viewer-canvas {
       width: 100%; max-height: 78vh; object-fit: contain; display: block;
       pointer-events: none;
     }
@@ -755,10 +1003,20 @@ WEB_TEMPLATE = """<!doctype html>
       font-size: clamp(13px, 2vw, 21px);
       font-weight: 800;
       letter-spacing: 1.5px;
-      color: rgba(239, 68, 68, 0.24);
+      color: rgba(239, 68, 68, 0.22);
       text-shadow: 0 0 2px rgba(255, 255, 255, 0.35);
       white-space: nowrap;
       font-family: monospace;
+    }
+    .loader-pill {
+      position: absolute;
+      top: 10px; right: 10px; z-index: 12;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid #334155;
+      color: #93c5fd;
+      font-size: 12px; font-weight: 600;
+      padding: 4px 10px; border-radius: 999px;
+      display: none;
     }
     .nav-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
     .nav-btn {
@@ -767,29 +1025,45 @@ WEB_TEMPLATE = """<!doctype html>
     }
     .nav-btn.primary { background: #2563eb; }
     .nav-btn:disabled { opacity: 0.4; pointer-events: none; }
-    .top-link { color: #93c5fd; text-decoration: none; font-size: 14px; display: inline-block; margin-bottom: 12px; }
     .alert-box {
       background: #1e293b; border: 1px solid #ef4444; border-radius: 14px;
       padding: 24px; text-align: center; margin-top: 40px;
     }
+    .status-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
     .id-pill {
       display: inline-block; background: #0f172a; border: 1px solid #334155;
       color: #38bdf8; font-weight: 700; padding: 4px 10px; border-radius: 8px;
-      font-size: 13px; margin-bottom: 10px;
+      font-size: 13px;
+    }
+    .cache-pill {
+      display: inline-block; background: #0f172a; border: 1px solid #334155;
+      color: #4ade80; font-weight: 600; padding: 4px 10px; border-radius: 8px;
+      font-size: 12px;
     }
   </style>
 </head>
 <body oncontextmenu="return false;">
-<div class="wrap">
+<div class="wrap" id="appRoot">
   {% if mode == 'denied' %}
     <div class="alert-box">
       <h2>⛔ Kirish cheklangan</h2>
       <p>{{ reason }}</p>
-      <p style="color:#94a3b8; font-size:14px;">Telegram botga qaytib, kerakli darsni tanlang yoki promo-kod kiriting.</p>
+      <p style="color:#94a3b8; font-size:14px;">Telegram botga qaytib, telefon raqamingizni ulashing yoki kerakli darsni tanlang.</p>
+      <div style="margin-top:16px;">
+        <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga qaytish</button>
+      </div>
     </div>
   {% elif mode == 'home' %}
-    <h1>📚 Darslar</h1>
-    <div class="sub">Darslarni ochish uchun Telegram bot menyusidan foydalaning</div>
+    <div class="action-bar">
+      <div>
+        <h1>📚 Darslar</h1>
+        <div class="sub" style="margin-bottom:0;">Dars yoki sahifani tanlang</div>
+      </div>
+      <div class="btn-group">
+        <button type="button" class="web-btn" onclick="location.reload()">🔄 Yangilash</button>
+        <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga qaytish</button>
+      </div>
+    </div>
     <div class="card">
       {% if decks %}
         {% for d in decks %}
@@ -797,7 +1071,7 @@ WEB_TEMPLATE = """<!doctype html>
           {% set count = d.slides|length %}
           <div class="lesson-row">
             <div>
-              <a class="topic-link" href="/deck/{{ idx }}?page=0&t={{ token }}">
+              <a class="topic-link" href="/deck/{{ d.msg_id }}?page=0&t={{ token }}">
                 {{ idx + 1 }}. {{ d.title }}
                 {% if d.doc_type %}<span class="badge">{{ d.doc_type }}</span>{% endif %}
               </a>
@@ -805,29 +1079,44 @@ WEB_TEMPLATE = """<!doctype html>
             </div>
             <div class="num-btns">
               {% for s in d.slides %}
-                <a class="num-btn" href="/deck/{{ idx }}?page={{ loop.index0 }}&t={{ token }}">{{ loop.index }}</a>
+                <a class="num-btn" href="/deck/{{ d.msg_id }}?page={{ loop.index0 }}&t={{ token }}">{{ loop.index }}</a>
               {% endfor %}
             </div>
           </div>
         {% endfor %}
       {% else %}
-        <p>Hali darslar yuklanmagan.</p>
+        <p>Hali faol darslar yuklanmagan.</p>
       {% endif %}
     </div>
   {% else %}
-    {% if token %}
-      <a class="top-link" href="/?t={{ token }}">⬅️ Darslar ro'yxatiga qaytish</a>
-    {% endif %}
+    <div class="action-bar">
+      <div class="btn-group">
+        {% if token %}
+          <a class="web-btn" href="/?t={{ token }}">📚 Barcha darslar</a>
+        {% endif %}
+        <button type="button" class="web-btn" onclick="goPage(0)">⏮ 1-bet</button>
+        <button type="button" class="web-btn" onclick="goPage(SLIDES.length - 1)">⏭ Oxirgi bet</button>
+      </div>
+      <div class="btn-group">
+        <button type="button" class="web-btn" id="prefetchAllBtn" onclick="prefetchAllToPhone()">📥 Telefon keshiga saqlash</button>
+        <button type="button" class="web-btn primary" onclick="toggleFullscreen()">⛶ Kattalashtirish</button>
+        <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga qaytish</button>
+      </div>
+    </div>
     <div class="card">
-      <div class="id-pill">🛡 Himoyalangan ko'rish • ID: {{ user_uid }}</div>
+      <div class="status-row">
+        <div class="id-pill">🛡 Himoyalangan ko'rish • ID: {{ user_uid }}</div>
+        <div class="cache-pill" id="cacheStatus">⚡ Telefon xotirasi tayyor</div>
+      </div>
       <h1 id="headTitle">{{ deck.title }} — Sahifa {{ page_idx + 1 }} / {{ total }}</h1>
       <div class="num-btns" id="numBtns" style="margin-bottom: 14px;">
         {% for s in deck.slides %}
           <button type="button" class="num-btn {% if loop.index0 == page_idx %}active{% endif %}" onclick="goPage({{ loop.index0 }})">{{ loop.index }}</button>
         {% endfor %}
       </div>
-      <div class="slide-stage">
-        <img id="slideImg" class="viewer-img" src="/img/{{ slide.image }}?t={{ token }}" alt="{{ slide.title }}" decoding="async">
+      <div class="slide-stage" id="slideStage">
+        <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
+        <canvas id="slideCanvas" class="viewer-canvas"></canvas>
         <div class="wm-layer" aria-hidden="true">
           {% for _ in range(12) %}
             <div class="wm-tag">ID:{{ user_uid }}</div>
@@ -842,28 +1131,162 @@ WEB_TEMPLATE = """<!doctype html>
     </div>
     <script>
       const DECK_TITLE = {{ deck.title | tojson }};
+      const DECK_MSG_ID = {{ deck.msg_id | tojson }};
       const SLIDES = {{ deck.slides | tojson }};
       const TOKEN = {{ token | tojson }};
+      const USER_UID = {{ user_uid | tojson }};
       let curIdx = {{ page_idx }};
-      const imgCache = {};
+      const memBlobCache = {};
+      const inflight = {};
+
+      // ===== 1. TELEFON BRAUZER XOTIRASI (IndexedDB) =====
+      const DB_NAME = 'lesson_client_cache_v1';
+      const STORE_NAME = 'slides';
+      const MAX_PHONE_ITEMS = 120;
+
+      function openPhoneDB() {
+        return new Promise((resolve) => {
+          if (!window.indexedDB) return resolve(null);
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+              st.createIndex('ts', 'ts', { unique: false });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        });
+      }
+
+      async function getFromPhoneDB(key) {
+        if (memBlobCache[key]) return memBlobCache[key];
+        const db = await openPhoneDB();
+        if (!db) return null;
+        return new Promise((resolve) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get(key);
+          req.onsuccess = () => {
+            const rec = req.result;
+            if (rec && rec.blob) {
+              memBlobCache[key] = rec.blob;
+              resolve(rec.blob);
+            } else {
+              resolve(null);
+            }
+          };
+          req.onerror = () => resolve(null);
+        });
+      }
+
+      async function putToPhoneDB(key, blob) {
+        memBlobCache[key] = blob;
+        const db = await openPhoneDB();
+        if (!db) return;
+        try {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          store.put({ key: key, blob: blob, ts: Date.now() });
+          const countReq = store.count();
+          countReq.onsuccess = () => {
+            if (countReq.result > MAX_PHONE_ITEMS) {
+              const idx = store.index('ts');
+              const cur = idx.openCursor();
+              let deleted = 0;
+              const toDel = countReq.result - MAX_PHONE_ITEMS;
+              cur.onsuccess = (ev) => {
+                const cursor = ev.target.result;
+                if (cursor && deleted < toDel) {
+                  store.delete(cursor.primaryKey);
+                  deleted++;
+                  cursor.continue();
+                }
+              };
+            }
+          };
+        } catch (e) {}
+      }
 
       function imgUrl(fname) {
-        return '/img/' + fname + (TOKEN ? ('?t=' + encodeURIComponent(TOKEN)) : '');
+        return '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
       }
 
-      function preload(idx) {
-        if (idx >= 0 && idx < SLIDES.length && !imgCache[idx]) {
-          const im = new Image();
-          im.src = imgUrl(SLIDES[idx].image);
-          imgCache[idx] = im;
+      async function fetchSlideBlob(idx, updateBadge) {
+        if (idx < 0 || idx >= SLIDES.length) return null;
+        const fname = SLIDES[idx].image;
+        const cacheKey = DECK_MSG_ID + ':' + fname;
+
+        const cached = await getFromPhoneDB(cacheKey);
+        if (cached) {
+          if (updateBadge) {
+            document.getElementById('cacheStatus').textContent = '⚡ Telefon xotirasidan ochildi (0 KB trafik)';
+          }
+          return cached;
         }
+
+        if (inflight[cacheKey]) return inflight[cacheKey];
+
+        inflight[cacheKey] = (async () => {
+          try {
+            const resp = await fetch(imgUrl(fname), { credentials: 'same-origin' });
+            if (!resp.ok) return null;
+            const blob = await resp.blob();
+            await putToPhoneDB(cacheKey, blob);
+            if (updateBadge) {
+              document.getElementById('cacheStatus').textContent = '📥 Yuklandi va telefon keshiga saqlandi';
+            }
+            return blob;
+          } catch (e) {
+            return null;
+          } finally {
+            delete inflight[cacheKey];
+          }
+        })();
+
+        return inflight[cacheKey];
       }
 
-      function goPage(idx) {
+      // ===== 2. TELEFON GPU/CANVAS ORQALI CHIZISH VA WATERMARK BOSISH =====
+      async function drawBlobToCanvas(blob) {
+        const canvas = document.getElementById('slideCanvas');
+        const ctx = canvas.getContext('2d');
+        const bmp = await createImageBitmap(blob);
+
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+
+        // Telefon GPU'sida piksel darajasida shaxsiy ID watermark chizish
+        ctx.save();
+        const fontSize = Math.max(18, Math.round(canvas.width / 42));
+        ctx.font = '800 ' + fontSize + 'px monospace';
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.17)';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        const stepX = Math.max(240, Math.round(canvas.width / 3));
+        const stepY = Math.max(170, Math.round(canvas.height / 4));
+        for (let y = stepY / 2; y < canvas.height; y += stepY) {
+          for (let x = stepX / 2; x < canvas.width; x += stepX) {
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.rotate(-24 * Math.PI / 180);
+            ctx.fillText('ID:' + USER_UID, 0, 0);
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+      }
+
+      async function goPage(idx) {
         if (idx < 0 || idx >= SLIDES.length) return;
         curIdx = idx;
         const s = SLIDES[curIdx];
-        document.getElementById('slideImg').src = imgUrl(s.image);
+        const loader = document.getElementById('loaderPill');
+
         document.getElementById('headTitle').textContent = DECK_TITLE + ' — Sahifa ' + (curIdx + 1) + ' / ' + SLIDES.length;
         document.getElementById('captionText').innerHTML = '<strong>' + (curIdx + 1) + ' / ' + SLIDES.length + '</strong> — ' + s.title;
         document.getElementById('prevBtn').disabled = (curIdx <= 0);
@@ -875,10 +1298,48 @@ WEB_TEMPLATE = """<!doctype html>
         }
         const q = '?page=' + curIdx + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
         history.replaceState(null, '', q);
-        preload(curIdx + 1);
-        preload(curIdx + 2);
-        preload(curIdx - 1);
+
+        loader.style.display = 'block';
+        const blob = await fetchSlideBlob(curIdx, true);
+        if (blob && curIdx === idx) {
+          await drawBlobToCanvas(blob);
+        }
+        loader.style.display = 'none';
+
+        // Qo'shni sahifalarni orqa fonda telefon xotirasiga oldindan yuklab qo'yish
+        fetchSlideBlob(curIdx + 1, false);
+        fetchSlideBlob(curIdx + 2, false);
+        fetchSlideBlob(curIdx - 1, false);
       }
+
+      async function prefetchAllToPhone() {
+        const btn = document.getElementById('prefetchAllBtn');
+        btn.disabled = true;
+        for (let i = 0; i < SLIDES.length; i++) {
+          btn.textContent = '📥 Yuklanmoqda: ' + (i + 1) + '/' + SLIDES.length;
+          await fetchSlideBlob(i, false);
+        }
+        btn.textContent = '✅ Telefon keshida (' + SLIDES.length + ' bet)';
+        document.getElementById('cacheStatus').textContent = '✅ Barcha sahifalar telefon xotirasida tayyor';
+      }
+
+      // Telefon ekranida barmoq bilan chap/o'ngga surish (Swipe)
+      let touchStartX = 0;
+      const stageEl = document.getElementById('slideStage');
+      stageEl.addEventListener('touchstart', (e) => {
+        if (e.changedTouches && e.changedTouches.length) {
+          touchStartX = e.changedTouches[0].clientX;
+        }
+      }, { passive: true });
+      stageEl.addEventListener('touchend', (e) => {
+        if (e.changedTouches && e.changedTouches.length) {
+          const dx = e.changedTouches[0].clientX - touchStartX;
+          if (Math.abs(dx) > 48) {
+            if (dx < 0) goPage(curIdx + 1);
+            else goPage(curIdx - 1);
+          }
+        }
+      }, { passive: true });
 
       document.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowRight') goPage(curIdx + 1);
@@ -889,30 +1350,104 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
+<script>
+  function closeMiniApp() {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg && typeof tg.close === 'function') {
+      tg.close();
+    } else {
+      window.close();
+    }
+  }
+
+  function toggleFullscreen() {
+    const stage = document.querySelector('.slide-stage');
+    if (!stage) return;
+    if (!document.fullscreenElement && stage.requestFullscreen) {
+      stage.requestFullscreen().catch(() => {});
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  (function () {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+  })();
+</script>
 </body>
 </html>
 """
 
 
-def authorize_web_user(token: str):
+def prompt_phone_on_tg(tg_id: int, reason_text: str = ""):
+    if not tg_id or tg_id <= 0:
+        return
+    now = int(time.time())
+    with phone_prompt_lock:
+        prev = last_phone_prompt.get(tg_id, 0)
+        if now - prev < 15:
+            return
+        last_phone_prompt[tg_id] = now
+
+    try:
+        st = load_state()
+        u = st.get("users", {}).get(str(tg_id))
+        if u and u.get("blocked") and tg_id != ADMIN_ID:
+            bot.send_message(
+                tg_id,
+                f"⛔ Sizning akkauntingiz (ID: `{u.get('uid', '')}`) bloklangan.",
+                parse_mode="Markdown"
+            )
+            return
+
+        msg = (
+            "🔐 **Veb-sahifani ochish uchun avtorizatsiya talab etiladi!**\n\n"
+            + (f"⚠️ _{reason_text}_\n\n" if reason_text else "")
+            + "Iltimos, pastdagi tugma orqali **telefon raqamingizni ulashing** — shundan so‘ng darslarni ochishingiz mumkin bo‘ladi:"
+        )
+        bot.send_message(tg_id, msg, reply_markup=phone_request_kb(), parse_mode="Markdown")
+    except Exception as e:
+        print(f"[Prompt phone error]: {e}")
+
+
+def authorize_web_user(token: str, tg_id_hint: int = 0):
     tg_id = verify_access_token(token)
+    target_tg_id = tg_id if tg_id is not None else (int(tg_id_hint) if int(tg_id_hint or 0) > 0 else 0)
+
     if tg_id is None:
-        return None, "Havola eskirgan yoki noto'g'ri. Telegram botdan /start bosib kiring."
+        if target_tg_id > 0:
+            prompt_phone_on_tg(target_tg_id, "Havola eskirgan yoki tasdiqlanmagan.")
+        return None, "Avtorizatsiya talab qilinadi. Telegram botga qaytib /start bosing va telefon raqamingizni ulashing."
+
     st = load_state()
     u = st["users"].get(str(tg_id))
     if u is None:
-        return None, "Foydalanuvchi topilmadi. Botda /start bosing."
+        prompt_phone_on_tg(tg_id, "Siz hali ro'yxatdan o'tmagansiz.")
+        return None, "Foydalanuvchi topilmadi. Botda /start bosib telefon raqamingizni ulashing."
+
     if u.get("blocked") and tg_id != ADMIN_ID:
         return None, "Sizning akkauntingiz xavfsizlik qoidalarini buzganlik sababli bloklangan."
+
     if not u.get("phone") and tg_id != ADMIN_ID:
-        return None, "Avval botda telefon raqamingizni ulashib ro'yxatdan o'ting."
+        prompt_phone_on_tg(tg_id, "Telefon raqamingiz ulashilmagan.")
+        return None, "Telefon raqam ulashilmagan. Telegram botda raqamingizni ulashing."
+
     return u, ""
 
 
 @app.route("/")
 def web_home():
     token = request.args.get("t", "")
-    u, err = authorize_web_user(token)
+    try:
+        tg_hint_int = int(request.args.get("tg_id", "0"))
+    except ValueError:
+        tg_hint_int = 0
+
+    u, err = authorize_web_user(token, tg_hint_int)
     if u is None:
         return render_template_string(WEB_TEMPLATE, mode="denied", reason=err), 403
     decks = load_decks()
@@ -921,22 +1456,33 @@ def web_home():
 
 @app.route("/health")
 def web_health():
-    return jsonify({"status": "ok", "decks": len(load_decks())})
+    with mem_lock:
+        ram_imgs = len(MEM_IMAGES)
+    return jsonify({"status": "ok", "decks": len(load_decks()), "ram_cached_slides": ram_imgs})
 
 
-@app.route("/deck/<int:deck_idx>")
-def web_deck(deck_idx: int):
+@app.route("/deck/<int:msg_id>")
+def web_deck(msg_id: int):
     token = request.args.get("t", "")
-    u, err = authorize_web_user(token)
+    try:
+        tg_hint_int = int(request.args.get("tg_id", "0"))
+    except ValueError:
+        tg_hint_int = 0
+
+    u, err = authorize_web_user(token, tg_hint_int)
     if u is None:
         return render_template_string(WEB_TEMPLATE, mode="denied", reason=err), 403
 
-    decks = load_decks()
-    if deck_idx < 0 or deck_idx >= len(decks):
-        return redirect(url_for("web_home", t=token))
+    deck = get_deck_by_msg_id(msg_id)
+    if deck is None:
+        return render_template_string(
+            WEB_TEMPLATE,
+            mode="denied",
+            reason="Bu dars kanaldan o'chirilgan yoki topilmadi."
+        ), 404
 
     tg_id = int(u["tg_id"])
-    unlocked = u.get("unlocked_decks", [])
+    unlocked = [int(x) for x in u.get("unlocked_decks", [])]
     if tg_id != ADMIN_ID:
         if is_red_dot_active() and int(u.get("quota", 2)) <= 2:
             return render_template_string(
@@ -944,14 +1490,25 @@ def web_deck(deck_idx: int):
                 mode="denied",
                 reason="🔴 Qizil tugma yoqilgan! Darslarni ko'rish uchun Telegram botda promo-kod kiriting."
             ), 403
-        if deck_idx not in unlocked:
+        if int(msg_id) not in unlocked:
             return render_template_string(
                 WEB_TEMPLATE,
                 mode="denied",
                 reason="Bu dars hali ochilmagan. Telegram bot menyusidan darsni oching yoki promo-kod kiriting."
             ), 403
 
-    deck = decks[deck_idx]
+    # Kanalda post hali borligini va rasmlar RAM'da tayyorligini tekshiramiz
+    if not hydrate_deck_images_if_needed(msg_id):
+        return render_template_string(
+            WEB_TEMPLATE,
+            mode="denied",
+            reason="Bu dars kanaldan o'chirilgani sababli ro'yxatdan olib tashlandi."
+        ), 404
+
+    deck = get_deck_by_msg_id(msg_id)
+    if deck is None:
+        return redirect(url_for("web_home", t=token))
+
     slides = deck.get("slides", [])
     if not slides:
         return redirect(url_for("web_home", t=token))
@@ -965,7 +1522,7 @@ def web_deck(deck_idx: int):
         WEB_TEMPLATE,
         mode="deck",
         deck=deck,
-        deck_idx=deck_idx,
+        deck_idx=msg_id,
         slide=slides[page_idx],
         page_idx=page_idx,
         total=len(slides),
@@ -980,12 +1537,21 @@ def web_img(filename: str):
     u, err = authorize_web_user(token)
     if u is None:
         return "Forbidden", 403
-    with mem_lock:
-        raw = MEM_IMAGES.get(filename)
+
+    raw = get_mem_image_lru(filename)
+
+    if not raw:
+        try:
+            mid = int(request.args.get("mid", "0"))
+        except ValueError:
+            mid = 0
+        if mid > 0 and hydrate_deck_images_if_needed(mid):
+            raw = get_mem_image_lru(filename)
+
     if not raw:
         return "Not found", 404
     resp = Response(raw, mimetype="image/webp")
-    resp.headers["Cache-Control"] = "private, max-age=3600"
+    resp.headers["Cache-Control"] = "private, max-age=86400"
     return resp
 
 
@@ -1074,27 +1640,28 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
     decks = load_decks()
     kb = InlineKeyboardMarkup(row_width=1)
     tg_id = int(u["tg_id"])
-    unlocked = set(u.get("unlocked_decks", []))
+    unlocked = {int(x) for x in u.get("unlocked_decks", [])}
     is_admin = (tg_id == ADMIN_ID)
 
     for idx, d in enumerate(decks):
+        msg_id = int(d.get("msg_id", 0))
         dtype = d.get("doc_type", "")
         icon = doc_icon(dtype)
         tag = f" [{dtype.upper()}]" if dtype else ""
         cnt = len(d.get("slides", []))
 
-        if is_admin or idx in unlocked:
+        if is_admin or msg_id in unlocked:
             kb.add(
                 InlineKeyboardButton(
                     f"✅ {icon} {idx + 1}. {d['title']}{tag} ({cnt} bet)",
-                    url=make_deck_link(tg_id, idx, 0)
+                    web_app=WebAppInfo(url=make_deck_link(tg_id, msg_id, 0))
                 )
             )
         else:
             kb.add(
                 InlineKeyboardButton(
                     f"🔒 {icon} {idx + 1}. {d['title']}{tag} ({cnt} bet)",
-                    callback_data=f"unlock_deck:{idx}"
+                    callback_data=f"unlock_deck:{msg_id}"
                 )
             )
 
@@ -1106,8 +1673,9 @@ def send_lessons_menu(chat_id: int, u: dict):
     # Avval kanaldagi o'chirilgan postlarni tekshirib, o'chganlarini ro'yxatdan chiqaramiz
     verify_channel_posts_alive()
     decks = load_decks()
+    active_ids = {int(d.get("msg_id", 0)) for d in decks}
     quota = int(u.get("quota", 2))
-    unlocked_cnt = len(u.get("unlocked_decks", []))
+    unlocked_cnt = len([x for x in u.get("unlocked_decks", []) if int(x) in active_ids])
     remain = max(0, quota - unlocked_cnt)
     uid = u.get("uid", 0)
     red_on = is_red_dot_active()
@@ -1238,8 +1806,10 @@ def btn_my_profile(message):
     u = ensure_registered(message)
     if u is None:
         return
+    decks = load_decks()
+    active_ids = {int(d.get("msg_id", 0)) for d in decks}
     quota = int(u.get("quota", 2))
-    unlocked_cnt = len(u.get("unlocked_decks", []))
+    unlocked_cnt = len([x for x in u.get("unlocked_decks", []) if int(x) in active_ids])
     remain = max(0, quota - unlocked_cnt)
     bot.send_message(
         message.chat.id,
@@ -1306,10 +1876,9 @@ def cmd_del_deck(message):
         bot.send_message(message.chat.id, "❌ Bunday raqamli dars topilmadi.")
         return
 
-    with mem_lock:
-        removed = MEM_DECKS.pop(idx)
-        _drop_deck_images_unlocked(removed)
-    bot.send_message(message.chat.id, f"✅ **{removed.get('title')}** darsi xotiradan o'chirildi.", parse_mode="Markdown")
+    msg_id = int(decks[idx].get("msg_id", 0))
+    title = remove_deck_by_msg_id(msg_id)
+    bot.send_message(message.chat.id, f"✅ **{title}** darsi server ro'yxati va xotirasidan o'chirildi.", parse_mode="Markdown")
 
 
 def _promo_count_kb() -> InlineKeyboardMarkup:
@@ -1391,6 +1960,8 @@ def admin_stats(message):
     promo_users = sum(1 for u in users.values() if int(u.get("quota", 2)) > 2)
     total_views = int(st.get("total_views", 0))
     active_promos = sum(1 for p in st.get("promos", {}).values() if len(p.get("used_by", [])) < int(p.get("max_uses", 1)))
+    with mem_lock:
+        ram_imgs = len(MEM_IMAGES)
 
     bot.send_message(
         message.chat.id,
@@ -1400,6 +1971,7 @@ def admin_stats(message):
         f"🎟 Promo olganlar: **{promo_users}**\n"
         f"⛔ Bloklanganlar: **{blocked_users}**\n"
         f"📚 Kanaldagi faol darslar: **{len(decks)}**\n"
+        f"🧠 Server RAM kesh: **{ram_imgs} / {MAX_RAM_IMAGES} bet** (qolgani telefon keshida)\n"
         f"👁 Jami dars ochishlar soni: **{total_views}**\n"
         f"🎫 Ishlatilmagan promo-kodlar: **{active_promos}**",
         parse_mode="Markdown"
@@ -1417,7 +1989,8 @@ def admin_top_books(message):
 
     ranked = []
     for idx, d in enumerate(decks):
-        v = int(deck_views.get(str(idx), 0))
+        mid = str(d.get("msg_id", 0))
+        v = int(deck_views.get(mid, 0))
         ranked.append((v, idx, d.get("title", f"Dars {idx+1}")))
     ranked.sort(key=lambda x: (-x[0], x[1]))
 
@@ -1694,7 +2267,7 @@ def on_callback(call):
 
     if data.startswith("unlock_deck:"):
         try:
-            deck_idx = int(data.split(":", 1)[1])
+            msg_id = int(data.split(":", 1)[1])
         except ValueError:
             bot.answer_callback_query(call.id, "Xato so'rov")
             return
@@ -1713,15 +2286,33 @@ def on_callback(call):
             )
             return
 
-        decks = load_decks()
-        if deck_idx < 0 or deck_idx >= len(decks):
+        # Dars kanalda hali ham mavjudligini tekshiramiz
+        status = check_channel_post_exists(msg_id)
+        if status is False:
+            remove_deck_by_msg_id(msg_id)
+            bot.answer_callback_query(call.id, "❌ Bu dars kanaldan o'chirilgan!", show_alert=True)
+            try:
+                bot.edit_message_reply_markup(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    reply_markup=lessons_inline_kb(u)
+                )
+            except Exception:
+                pass
+            return
+
+        deck = get_deck_by_msg_id(msg_id)
+        if deck is None:
             bot.answer_callback_query(call.id, "Dars topilmadi")
             return
+
+        decks = load_decks()
+        active_ids = {int(d.get("msg_id", 0)) for d in decks}
 
         st = load_state()
         key = str(tg_id)
         u_db = st["users"][key]
-        unlocked = u_db.get("unlocked_decks", [])
+        unlocked = [int(x) for x in u_db.get("unlocked_decks", []) if int(x) in active_ids]
         quota = int(u_db.get("quota", 2))
 
         if tg_id != ADMIN_ID and bool(st.get("red_button_active", False)) and quota <= 2:
@@ -1738,7 +2329,7 @@ def on_callback(call):
             )
             return
 
-        if deck_idx not in unlocked and tg_id != ADMIN_ID:
+        if msg_id not in unlocked and tg_id != ADMIN_ID:
             if len(unlocked) >= quota:
                 bot.answer_callback_query(call.id, "Bepul limit tugadi!", show_alert=True)
                 kb = InlineKeyboardMarkup(row_width=1)
@@ -1753,12 +2344,12 @@ def on_callback(call):
                 )
                 return
 
-            unlocked.append(deck_idx)
+            unlocked.append(msg_id)
             u_db["unlocked_decks"] = unlocked
 
         u_db["views"] = int(u_db.get("views", 0)) + 1
         u_db["last_active"] = int(time.time())
-        st["deck_views"][str(deck_idx)] = int(st["deck_views"].get(str(deck_idx), 0)) + 1
+        st["deck_views"][str(msg_id)] = int(st["deck_views"].get(str(msg_id), 0)) + 1
         st["total_views"] = int(st.get("total_views", 0)) + 1
         save_state(st)
 
@@ -1772,12 +2363,17 @@ def on_callback(call):
         except Exception:
             pass
 
-        link = make_deck_link(tg_id, deck_idx, 0)
+        link = make_deck_link(tg_id, msg_id, 0)
         open_kb = InlineKeyboardMarkup(row_width=1)
-        open_kb.add(InlineKeyboardButton(f"📖 {decks[deck_idx]['title']} — Ochish", url=link))
+        open_kb.add(
+            InlineKeyboardButton(
+                f"📖 {deck['title']} — Mini App'da ochish",
+                web_app=WebAppInfo(url=link)
+            )
+        )
         bot.send_message(
             call.message.chat.id,
-            f"✅ **{decks[deck_idx]['title']}** darsi ochildi!\n"
+            f"✅ **{deck['title']}** darsi ochildi!\n"
             f"🛡 Sahifada sizning shaxsiy ID (`{u_db['uid']}`) ko'rinadi.",
             reply_markup=open_kb,
             parse_mode="Markdown"
@@ -1937,7 +2533,10 @@ def handle_channel_material_bg(message):
             img = Image.open(io.BytesIO(data)).convert("RGB")
             out = put_mem_image(img, f"p_{message.message_id}")
             pages = [{"title": note or topic_title, "image": out}]
-            add_slides_to_topic(topic_title, pages, msg_id=message.message_id, file_name=topic_title, doc_type="img")
+            add_slides_to_topic(
+                topic_title, pages, msg_id=message.message_id,
+                file_name=topic_title, doc_type="img", raw_caption=raw_caption
+            )
             notify_admin_channel_table(topic_title, len(pages))
             return
 
@@ -1972,7 +2571,10 @@ def handle_channel_material_bg(message):
                     out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", f"{prefix}_info")
                     pages = [{"title": fname, "image": out}]
 
-                add_slides_to_topic(topic_title, pages, msg_id=message.message_id, file_name=fname, doc_type=doc_type)
+                add_slides_to_topic(
+                    topic_title, pages, msg_id=message.message_id,
+                    file_name=fname, doc_type=doc_type, raw_caption=raw_caption
+                )
                 notify_admin_channel_table(topic_title, len(pages))
             finally:
                 try:
@@ -1993,9 +2595,11 @@ def on_channel_material(message):
 
 if __name__ == "__main__":
     load_state()
+    load_decks_meta()
+    verify_channel_posts_alive()
     threading.Thread(target=channel_sync_loop, daemon=True).start()
     t = threading.Thread(target=run_web, daemon=True)
     t.start()
     print(f"Web sahifa ishga tushdi: http://127.0.0.1:{WEB_PORT} (Public/LAN: {base_web_url()})")
-    print("Bot ishga tushdi (Faqat CHANNEL_ID maxfiy kanal rejimi)...")
+    print("Bot ishga tushdi (CHANNEL_ID sinxronlangan rejim)...")
     bot.infinity_polling(allowed_updates=["message", "callback_query", "channel_post"])
