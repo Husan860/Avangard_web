@@ -133,7 +133,7 @@ def enforce_memory_budget(force_trim: bool = False):
     ram_mb = get_process_ram_mb()
     target_limit = MAX_RAM_MB * (0.72 if force_trim else 0.90)
     with mem_lock:
-        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (ram_mb > target_limit and len(MEM_IMAGES) > 4):
+        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (ram_mb > target_limit and len(MEM_IMAGES) > 12):
             _, evicted = MEM_IMAGES.popitem(last=False)
             _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
             if len(MEM_IMAGES) > 0:
@@ -441,7 +441,7 @@ def put_mem_image(img: Image.Image, key_base: str) -> str:
             _ram_bytes_total = max(0, _ram_bytes_total - len(old_b))
         MEM_IMAGES[key] = raw
         _ram_bytes_total += len(raw)
-        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (get_process_ram_mb() > MAX_RAM_MB * 0.90 and len(MEM_IMAGES) > 4):
+        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (get_process_ram_mb() > MAX_RAM_MB * 0.92 and len(MEM_IMAGES) > 12):
             _, evicted = MEM_IMAGES.popitem(last=False)
             _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
     return key
@@ -1437,6 +1437,7 @@ WEB_TEMPLATE = """<!doctype html>
             const resp = await fetch(imgUrl(fname), { credentials: 'same-origin' });
             if (!resp.ok) return null;
             const blob = await resp.blob();
+            if (!blob || blob.size < 64) return null;
             await putToPhoneDB(cacheKey, blob);
             if (updateBadge) {
               document.getElementById('cacheStatus').textContent = '📥 Yuklandi va telefon keshiga saqlandi';
@@ -1452,17 +1453,53 @@ WEB_TEMPLATE = """<!doctype html>
         return inflight[cacheKey];
       }
 
+      function loadImageFromBlob(blob) {
+        return new Promise((resolve, reject) => {
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            URL.revokeObjectURL(url);
+            resolve(img);
+          };
+          img.onerror = (err) => {
+            URL.revokeObjectURL(url);
+            reject(err);
+          };
+          img.src = url;
+        });
+      }
+
       // ===== 2. TELEFON GPU/CANVAS ORQALI CHIZISH VA WATERMARK BOSISH =====
       async function drawBlobToCanvas(blob) {
         const canvas = document.getElementById('slideCanvas');
         const ctx = canvas.getContext('2d');
-        const bmp = await createImageBitmap(blob);
+        let source = null;
+        let w = 0, h = 0;
 
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
+        if (typeof createImageBitmap === 'function') {
+          try {
+            const bmp = await createImageBitmap(blob);
+            source = bmp;
+            w = bmp.width;
+            h = bmp.height;
+          } catch (e) {
+            source = null;
+          }
+        }
+        if (!source) {
+          const img = await loadImageFromBlob(blob);
+          source = img;
+          w = img.naturalWidth || img.width;
+          h = img.naturalHeight || img.height;
+        }
+
+        canvas.width = w;
+        canvas.height = h;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(bmp, 0, 0);
-        bmp.close();
+        ctx.drawImage(source, 0, 0);
+        if (source && typeof source.close === 'function') {
+          source.close();
+        }
 
         // Telefon GPU'sida piksel darajasida shaxsiy ID watermark chizish
         ctx.save();
@@ -1517,11 +1554,22 @@ WEB_TEMPLATE = """<!doctype html>
           }
         }
         loader.style.display = 'flex';
-        const blob = await fetchSlideBlob(curIdx, true);
-        if (blob && curIdx === idx) {
-          await drawBlobToCanvas(blob);
+        try {
+          const blob = await fetchSlideBlob(curIdx, true);
+          if (blob && curIdx === idx) {
+            await drawBlobToCanvas(blob);
+            loader.style.display = 'none';
+          } else if (curIdx === idx) {
+            if (titleEl) titleEl.textContent = '⚠️ Sahifa yuklanmadi';
+            if (quoteEl) quoteEl.textContent = 'Serverdan rasm olinmadi. Qayta urinib ko\'ring yoki sahifani yangilang.';
+            document.getElementById('cacheStatus').textContent = '⚠️ Rasm yuklanmadi';
+          }
+        } catch (err) {
+          if (curIdx === idx) {
+            if (titleEl) titleEl.textContent = '⚠️ Tasvirni ochishda xatolik';
+            if (quoteEl) quoteEl.textContent = String(err && err.message ? err.message : 'Qayta urinib ko\'ring');
+          }
         }
-        loader.style.display = 'none';
 
         // Qo'shni sahifalarni orqa fonda telefon xotirasiga oldindan yuklab qo'yish
         fetchSlideBlob(curIdx + 1, false);
@@ -1771,8 +1819,18 @@ def web_img(filename: str):
             mid = int(request.args.get("mid", "0"))
         except ValueError:
             mid = 0
-        if mid > 0 and hydrate_deck_images_if_needed(mid, is_admin_req=(int(u["tg_id"]) == ADMIN_ID)):
-            raw = get_mem_image_lru(filename)
+        if mid > 0:
+            is_adm = (int(u["tg_id"]) == ADMIN_ID)
+            if hydrate_deck_images_if_needed(mid, is_admin_req=is_adm):
+                raw = get_mem_image_lru(filename)
+            # Agar keshda qisman rasm bo'lib, kerakli sahifa tushib qolgan bo'lsa, darsni to'liq qayta yuklaymiz
+            if not raw:
+                d_obj = get_deck_by_msg_id(mid)
+                if d_obj is not None:
+                    with mem_lock:
+                        _drop_deck_images_unlocked(d_obj)
+                    if hydrate_deck_images_if_needed(mid, is_admin_req=is_adm):
+                        raw = get_mem_image_lru(filename)
 
     if not raw:
         return "Not found", 404
