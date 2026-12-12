@@ -54,7 +54,10 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
+SECRET_KEY = os.getenv("SECRET_KEY", "") or (
+    hashlib.sha256((BOT_TOKEN + ":avangard_web_secret_v1").encode("utf-8")).hexdigest()[:48]
+    if BOT_TOKEN else secrets.token_hex(24)
+)
 MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "45"))  # Server RAM himoyasi (LRU limit, bepul 512MB RAM uchun mos)
 MAX_RAM_MB = int(os.getenv("MAX_RAM_MB", "360"))          # Jarayon RAM chegarasi (MB, 512MB bepul tarifdan oshmasligi uchun)
 MAX_CPU_PCT = float(os.getenv("MAX_CPU_PCT", "78.0"))     # Maksimal CPU yuklama foizi (%)
@@ -62,10 +65,12 @@ MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "1"))  # Bir vaqtning
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
+IMG_CACHE_DIR = os.path.join(BASE_DIR, "img_cache")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 DECKS_META_FILE = os.path.join(BASE_DIR, "decks_meta.json")
 
 os.makedirs(TMP_DIR, exist_ok=True)
+os.makedirs(IMG_CACHE_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
@@ -422,19 +427,34 @@ def get_deck_by_msg_id(msg_id: int):
     return None
 
 
+def _safe_cache_path(filename: str) -> str:
+    safe_name = os.path.basename(filename or "")
+    return os.path.join(IMG_CACHE_DIR, safe_name)
+
+
 def put_mem_image(img: Image.Image, key_base: str) -> str:
     global _ram_bytes_total
-    if img.mode not in ("RGB", "RGBA"):
-        img = img.convert("RGB")
+    if img.mode != "RGB":
+        if img.mode == "RGBA":
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[3])
+            img = bg
+        else:
+            img = img.convert("RGB")
     max_w = 1280
     if img.width > max_w:
         ratio = max_w / float(img.width)
         new_h = max(1, int(img.height * ratio))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, "WEBP", quality=80, method=4)
+    img.save(buf, "JPEG", quality=84, optimize=True)
     raw = buf.getvalue()
-    key = f"{key_base}.webp"
+    key = f"{key_base}.jpg"
+    try:
+        with open(_safe_cache_path(key), "wb") as f:
+            f.write(raw)
+    except Exception as e:
+        print(f"[Disk image cache write error]: {e}")
     with mem_lock:
         if key in MEM_IMAGES:
             old_b = MEM_IMAGES.pop(key)
@@ -448,20 +468,42 @@ def put_mem_image(img: Image.Image, key_base: str) -> str:
 
 
 def get_mem_image_lru(filename: str):
+    global _ram_bytes_total
     with mem_lock:
         raw = MEM_IMAGES.get(filename)
         if raw is not None:
             MEM_IMAGES.move_to_end(filename)
-        return raw
+            return raw
+
+    disk_path = _safe_cache_path(filename)
+    if os.path.exists(disk_path):
+        try:
+            with open(disk_path, "rb") as f:
+                raw = f.read()
+            if raw:
+                with mem_lock:
+                    MEM_IMAGES[filename] = raw
+                    _ram_bytes_total += len(raw)
+                return raw
+        except Exception:
+            pass
+    return None
 
 
 def _drop_deck_images_unlocked(deck: dict):
     global _ram_bytes_total
     for s in deck.get("slides", []):
         img_key = s.get("image")
-        if img_key and img_key in MEM_IMAGES:
-            evicted = MEM_IMAGES.pop(img_key)
-            _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
+        if img_key:
+            if img_key in MEM_IMAGES:
+                evicted = MEM_IMAGES.pop(img_key)
+                _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
+            try:
+                p = _safe_cache_path(img_key)
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
 
 
 def _cleanup_user_unlocked_msg_id(msg_id: int):
@@ -555,9 +597,7 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
 
     slides = deck.get("slides", [])
     if slides:
-        with mem_lock:
-            all_present = all(s.get("image") in MEM_IMAGES for s in slides)
-        if all_present:
+        if all(get_mem_image_lru(s.get("image", "")) is not None for s in slides):
             return True
 
     with PriorityTaskSlot(is_admin_req=is_admin_req, tag=f"hydrate_{msg_id}"), hydration_lock:
@@ -566,9 +606,8 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
             return False
         slides = deck.get("slides", [])
         if slides:
-            with mem_lock:
-                if all(s.get("image") in MEM_IMAGES for s in slides):
-                    return True
+            if all(get_mem_image_lru(s.get("image", "")) is not None for s in slides):
+                return True
 
         if not CHANNEL_ID or not ADMIN_ID:
             return False
@@ -1340,6 +1379,7 @@ WEB_TEMPLATE = """<!doctype html>
       const DECK_MSG_ID = {{ deck.msg_id | tojson }};
       const SLIDES = {{ deck.slides | tojson }};
       const TOKEN = {{ token | tojson }};
+      const USER_TG_ID = {{ user_tg_id | tojson }};
       const USER_UID = {{ user_uid | tojson }};
       let curIdx = {{ page_idx }};
       const memBlobCache = {};
@@ -1414,8 +1454,13 @@ WEB_TEMPLATE = """<!doctype html>
         } catch (e) {}
       }
 
-      function imgUrl(fname) {
-        return '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
+      function imgUrl(fname, retryAttempt) {
+        let u = '/img/' + encodeURIComponent(fname)
+          + '?mid=' + encodeURIComponent(DECK_MSG_ID)
+          + '&tg_id=' + encodeURIComponent(USER_TG_ID);
+        if (TOKEN) u += '&t=' + encodeURIComponent(TOKEN);
+        if (retryAttempt) u += '&r=' + retryAttempt + '_' + Date.now();
+        return u;
       }
 
       async function fetchSlideBlob(idx, updateBadge) {
@@ -1558,40 +1603,62 @@ WEB_TEMPLATE = """<!doctype html>
         const canvasEl = document.getElementById('slideCanvas');
         loader.style.display = 'flex';
 
+        let loadedFromCache = false;
         const cachedBlob = await getFromPhoneDB(DECK_MSG_ID + ':' + s.image);
-        if (cachedBlob && curIdx === idx) {
+        if (cachedBlob && cachedBlob.size > 100 && curIdx === idx) {
           try {
             await drawBlobToCanvas(cachedBlob);
             canvasEl.style.display = 'block';
             imgEl.style.display = 'none';
             loader.style.display = 'none';
+            loadedFromCache = true;
             document.getElementById('cacheStatus').textContent = '⚡ Keshdan ochildi (0 KB trafik)';
           } catch (e) {
+            delete memBlobCache[DECK_MSG_ID + ':' + s.image];
             canvasEl.style.display = 'none';
             imgEl.style.display = 'block';
           }
         }
 
-        if (!cachedBlob || imgEl.style.display !== 'none') {
-          const directUrl = imgUrl(s.image);
-          imgEl.onload = () => {
-            if (curIdx === idx) {
-              imgEl.style.display = 'block';
-              canvasEl.style.display = 'none';
-              loader.style.display = 'none';
-              document.getElementById('cacheStatus').textContent = '📥 Sahifa tayyor';
-            }
-          };
-          imgEl.onerror = () => {
-            if (curIdx === idx) {
+        if (!loadedFromCache) {
+          let attempt = 0;
+          const maxAttempts = 3;
+          const tryLoadDirect = () => {
+            if (curIdx !== idx) return;
+            attempt++;
+            imgEl.style.display = 'block';
+            canvasEl.style.display = 'none';
+            imgEl.onload = () => {
+              if (curIdx === idx) {
+                imgEl.style.display = 'block';
+                canvasEl.style.display = 'none';
+                loader.style.display = 'none';
+                document.getElementById('cacheStatus').textContent = '📥 Sahifa tayyor';
+                fetchSlideBlob(curIdx, false);
+              }
+            };
+            imgEl.onerror = async () => {
+              if (curIdx !== idx) return;
+              if (attempt < maxAttempts) {
+                if (titleEl) titleEl.textContent = '⏳ Qayta ulanmoqda (' + attempt + '/' + maxAttempts + ')...';
+                setTimeout(tryLoadDirect, 900 * attempt);
+                return;
+              }
+              let errDetail = 'Serverdan rasm olinmadi.';
+              try {
+                const probe = await fetch(imgUrl(s.image, 99), { credentials: 'same-origin' });
+                if (!probe.ok) {
+                  const txt = await probe.text();
+                  errDetail = 'Xato kodi: ' + probe.status + (txt ? (' (' + txt.slice(0, 60) + ')') : '');
+                }
+              } catch (e) {}
               if (titleEl) titleEl.textContent = '⚠️ Sahifa yuklanmadi';
-              if (quoteEl) quoteEl.textContent = 'Serverdan rasm olinmadi. Yangilash tugmasini bosing.';
-              document.getElementById('cacheStatus').textContent = '⚠️ Rasm yuklanmadi';
-            }
+              if (quoteEl) quoteEl.textContent = errDetail + ' — Botda /sync bosib qayta kiring.';
+              document.getElementById('cacheStatus').textContent = '⚠️ ' + errDetail;
+            };
+            imgEl.src = imgUrl(s.image, attempt);
           };
-          imgEl.src = directUrl;
-          // Orqa fonda IndexedDB keshiga saqlab qo'yamiz
-          fetchSlideBlob(curIdx, false);
+          tryLoadDirect();
         }
 
         // Qo'shni sahifalarni orqa fonda telefon xotirasiga oldindan yuklab qo'yish
@@ -1831,9 +1898,13 @@ def web_deck(msg_id: int):
 @app.route("/img/<path:filename>")
 def web_img(filename: str):
     token = request.args.get("t", "")
-    u, err = authorize_web_user(token)
+    try:
+        tg_hint = int(request.args.get("tg_id", "0"))
+    except ValueError:
+        tg_hint = 0
+    u, err = authorize_web_user(token, tg_hint)
     if u is None:
-        return "Forbidden", 403
+        return f"Forbidden: {err}", 403
 
     raw = get_mem_image_lru(filename)
 
@@ -1846,7 +1917,6 @@ def web_img(filename: str):
             is_adm = (int(u["tg_id"]) == ADMIN_ID)
             if hydrate_deck_images_if_needed(mid, is_admin_req=is_adm):
                 raw = get_mem_image_lru(filename)
-            # Agar keshda qisman rasm bo'lib, kerakli sahifa tushib qolgan bo'lsa, darsni to'liq qayta yuklaymiz
             if not raw:
                 d_obj = get_deck_by_msg_id(mid)
                 if d_obj is not None:
@@ -1857,7 +1927,8 @@ def web_img(filename: str):
 
     if not raw:
         return "Not found", 404
-    resp = Response(raw, mimetype="image/webp")
+    mime = "image/webp" if filename.lower().endswith(".webp") else "image/jpeg"
+    resp = Response(raw, mimetype=mime)
     resp.headers["Cache-Control"] = "no-store, max-age=0"
     resp.headers["Access-Control-Allow-Origin"] = "*"
     return resp
