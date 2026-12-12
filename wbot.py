@@ -49,30 +49,23 @@ except ImportError:
     openpyxl = None
 
 
-BOT_TOKEN = os.getenv("BT_TOKEN", "")
-ADMIN_ID = int(os.getenv("AD_ID") or "0")
-CHANNEL_ID = int(os.getenv("CH_ID") or "0")
-if not (BOT_TOKEN and ADMIN_ID and CHANNEL_ID):
-    raise SystemExit("BT_TOKEN, AD_ID va CH_ID environment o'zgaruvchilarini kiriting!")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
-RENDER_URL = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEB_URL") or "").rstrip("/")
-SECRET_KEY = os.getenv("SECRET_KEY", "") or (
-    hashlib.sha256((BOT_TOKEN + ":avangard_web_secret_v1").encode("utf-8")).hexdigest()[:48]
-    if BOT_TOKEN else secrets.token_hex(24)
-)
-MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "180"))  # Kengaytirilgan RAM rasm keshi
-MAX_RAM_MB = int(os.getenv("MAX_RAM_MB", "460"))          # Kengaytirilgan RAM chegarasi (MB)
-MAX_CPU_PCT = float(os.getenv("MAX_CPU_PCT", "92.0"))     # Kengaytirilgan CPU yuklama chegarasi (%)
-MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "4"))  # Bir vaqtning o'zida 4 tagacha parallel oqim
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
+MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "45"))  # Server RAM himoyasi (LRU limit, bepul 512MB RAM uchun mos)
+MAX_RAM_MB = int(os.getenv("MAX_RAM_MB", "360"))          # Jarayon RAM chegarasi (MB, 512MB bepul tarifdan oshmasligi uchun)
+MAX_CPU_PCT = float(os.getenv("MAX_CPU_PCT", "78.0"))     # Maksimal CPU yuklama foizi (%)
+MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "1"))  # Bir vaqtning o'zida og'ir vazifalar soni (navbat bilan)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
-IMG_CACHE_DIR = os.path.join(BASE_DIR, "img_cache")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 DECKS_META_FILE = os.path.join(BASE_DIR, "decks_meta.json")
 
 os.makedirs(TMP_DIR, exist_ok=True)
-os.makedirs(IMG_CACHE_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
@@ -83,7 +76,7 @@ app = Flask(__name__)
 # qolgan yuklama foydalanuvchi telefonining IndexedDB keshiga va Canvas GPU'siga o'tkaziladi.
 MEM_DECKS = []              # [{"msg_id": int, "title": str, "file_name": str, "doc_type": str, "caption": str, "slides": [{"title": str, "image": str, "caption": str}]}]
 MEM_IMAGES = OrderedDict()  # key -> bytes (WEBP), LRU tartibida
-mem_lock = threading.RLock()  # qayta kirish mumkin (deadlock bo'lmasligi uchun)
+mem_lock = threading.Lock()
 state_lock = threading.Lock()
 hydration_lock = threading.Lock()
 channel_lock = threading.Lock()  # Kanalga tashlangan fayllar o'zaro parallel bo'lib serverni bo'g'masligi uchun
@@ -140,7 +133,7 @@ def enforce_memory_budget(force_trim: bool = False):
     ram_mb = get_process_ram_mb()
     target_limit = MAX_RAM_MB * (0.72 if force_trim else 0.90)
     with mem_lock:
-        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (ram_mb > target_limit and len(MEM_IMAGES) > 12):
+        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (ram_mb > target_limit and len(MEM_IMAGES) > 4):
             _, evicted = MEM_IMAGES.popitem(last=False)
             _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
             if len(MEM_IMAGES) > 0:
@@ -429,83 +422,46 @@ def get_deck_by_msg_id(msg_id: int):
     return None
 
 
-def _safe_cache_path(filename: str) -> str:
-    safe_name = os.path.basename(filename or "")
-    return os.path.join(IMG_CACHE_DIR, safe_name)
-
-
 def put_mem_image(img: Image.Image, key_base: str) -> str:
     global _ram_bytes_total
-    if img.mode != "RGB":
-        if img.mode == "RGBA":
-            bg = Image.new("RGB", img.size, (255, 255, 255))
-            bg.paste(img, mask=img.split()[3])
-            img = bg
-        else:
-            img = img.convert("RGB")
-    max_w = 1600
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGB")
+    max_w = 1280
     if img.width > max_w:
         ratio = max_w / float(img.width)
         new_h = max(1, int(img.height * ratio))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=88, optimize=True)
+    img.save(buf, "WEBP", quality=80, method=4)
     raw = buf.getvalue()
-    key = f"{key_base}.jpg"
-    try:
-        with open(_safe_cache_path(key), "wb") as f:
-            f.write(raw)
-    except Exception as e:
-        print(f"[Disk image cache write error]: {e}")
+    key = f"{key_base}.webp"
     with mem_lock:
         if key in MEM_IMAGES:
             old_b = MEM_IMAGES.pop(key)
             _ram_bytes_total = max(0, _ram_bytes_total - len(old_b))
         MEM_IMAGES[key] = raw
         _ram_bytes_total += len(raw)
-        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (get_process_ram_mb() > MAX_RAM_MB * 0.92 and len(MEM_IMAGES) > 12):
+        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (get_process_ram_mb() > MAX_RAM_MB * 0.90 and len(MEM_IMAGES) > 4):
             _, evicted = MEM_IMAGES.popitem(last=False)
             _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
     return key
 
 
 def get_mem_image_lru(filename: str):
-    global _ram_bytes_total
     with mem_lock:
         raw = MEM_IMAGES.get(filename)
         if raw is not None:
             MEM_IMAGES.move_to_end(filename)
-            return raw
-
-    disk_path = _safe_cache_path(filename)
-    if os.path.exists(disk_path):
-        try:
-            with open(disk_path, "rb") as f:
-                raw = f.read()
-            if raw:
-                with mem_lock:
-                    MEM_IMAGES[filename] = raw
-                    _ram_bytes_total += len(raw)
-                return raw
-        except Exception:
-            pass
-    return None
+        return raw
 
 
-def _drop_deck_images_unlocked(deck: dict, keep=()):
+def _drop_deck_images_unlocked(deck: dict):
     global _ram_bytes_total
     for s in deck.get("slides", []):
         img_key = s.get("image")
-        if img_key and img_key not in keep:
-            if img_key in MEM_IMAGES:
-                evicted = MEM_IMAGES.pop(img_key)
-                _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
-            try:
-                p = _safe_cache_path(img_key)
-                if os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
+        if img_key and img_key in MEM_IMAGES:
+            evicted = MEM_IMAGES.pop(img_key)
+            _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
 
 
 def _cleanup_user_unlocked_msg_id(msg_id: int):
@@ -599,9 +555,10 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
 
     slides = deck.get("slides", [])
     if slides:
-        if all(get_mem_image_lru(s.get("image", "")) is not None for s in slides):
+        with mem_lock:
+            all_present = all(s.get("image") in MEM_IMAGES for s in slides)
+        if all_present:
             return True
-        # Eski .webp yozuvlari bo'lsa, kanaldan yangi .jpg formatda qayta yuklashga ruxsat beramiz
 
     with PriorityTaskSlot(is_admin_req=is_admin_req, tag=f"hydrate_{msg_id}"), hydration_lock:
         deck = get_deck_by_msg_id(msg_id)
@@ -609,16 +566,15 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
             return False
         slides = deck.get("slides", [])
         if slides:
-            if all(get_mem_image_lru(s.get("image", "")) is not None for s in slides):
-                return True
+            with mem_lock:
+                if all(s.get("image") in MEM_IMAGES for s in slides):
+                    return True
 
         if not CHANNEL_ID or not ADMIN_ID:
             return False
 
         try:
-            # copy_message faqat message_id qaytaradi (fayl/rasm yo'q),
-            # forward_message esa to'liq Message obyektini qaytaradi
-            copied = bot.forward_message(
+            copied = bot.copy_message(
                 chat_id=ADMIN_ID,
                 from_chat_id=CHANNEL_ID,
                 message_id=int(msg_id),
@@ -631,7 +587,7 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
         except Exception as e:
             err_txt = str(e).lower()
             if (
-                "message to forward not found" in err_txt
+                "message to copy not found" in err_txt
                 or "message_id_invalid" in err_txt
                 or "message not found" in err_txt
             ):
@@ -980,8 +936,7 @@ def add_slides_to_topic(
             MEM_DECKS.append(target)
         else:
             old_msg_id = int(target.get("msg_id", 0))
-            # Yangi yaratilgan (nomi bir xil) rasmlarni o'chirib yubormaslik kerak
-            _drop_deck_images_unlocked(target, keep={p["image"] for p in slides_data})
+            _drop_deck_images_unlocked(target)
             target["msg_id"] = int(msg_id)
             target["title"] = topic_title
             target["slides"] = slides_data
@@ -1366,11 +1321,7 @@ WEB_TEMPLATE = """<!doctype html>
           <div class="loader-title" id="loaderTitle">⏳ Yuklanmoqda...</div>
           <div class="loader-quote" id="loaderQuote">«Sabr — insondagi eng go'zal fazilat.» Navbat bilan tayyorlanmoqda, biroz kuting...</div>
         </div>
-        <img id="slideImg" class="viewer-canvas"
-             src="/img/{{ slide.image }}?mid={{ deck.msg_id }}&tg_id={{ user_tg_id }}&t={{ token }}"
-             onload="document.getElementById('loaderPill').style.display='none'; document.getElementById('cacheStatus').textContent='📥 Sahifa tayyor';"
-             alt="Dars sahifasi" draggable="false" />
-        <canvas id="slideCanvas" class="viewer-canvas" style="display:none;"></canvas>
+        <canvas id="slideCanvas" class="viewer-canvas"></canvas>
         <div class="wm-layer" aria-hidden="true">
           {% for _ in range(12) %}
             <div class="wm-tag">ID:{{ user_uid }}</div>
@@ -1388,7 +1339,6 @@ WEB_TEMPLATE = """<!doctype html>
       const DECK_MSG_ID = {{ deck.msg_id | tojson }};
       const SLIDES = {{ deck.slides | tojson }};
       const TOKEN = {{ token | tojson }};
-      const USER_TG_ID = {{ user_tg_id | tojson }};
       const USER_UID = {{ user_uid | tojson }};
       let curIdx = {{ page_idx }};
       const memBlobCache = {};
@@ -1397,34 +1347,21 @@ WEB_TEMPLATE = """<!doctype html>
       // ===== 1. TELEFON BRAUZER XOTIRASI (IndexedDB) =====
       const DB_NAME = 'lesson_client_cache_v1';
       const STORE_NAME = 'slides';
-      const MAX_PHONE_ITEMS = 300;
+      const MAX_PHONE_ITEMS = 120;
 
       function openPhoneDB() {
         return new Promise((resolve) => {
           if (!window.indexedDB) return resolve(null);
-          let done = false;
-          const finish = (val) => {
-            if (!done) {
-              done = true;
-              resolve(val);
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+              st.createIndex('ts', 'ts', { unique: false });
             }
           };
-          setTimeout(() => finish(null), 1200);
-          try {
-            const req = indexedDB.open(DB_NAME, 1);
-            req.onupgradeneeded = (e) => {
-              const db = e.target.result;
-              if (!db.objectStoreNames.contains(STORE_NAME)) {
-                const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-                st.createIndex('ts', 'ts', { unique: false });
-              }
-            };
-            req.onsuccess = () => finish(req.result);
-            req.onerror = () => finish(null);
-            req.onblocked = () => finish(null);
-          } catch (err) {
-            finish(null);
-          }
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
         });
       }
 
@@ -1476,13 +1413,8 @@ WEB_TEMPLATE = """<!doctype html>
         } catch (e) {}
       }
 
-      function imgUrl(fname, retryAttempt) {
-        let u = '/img/' + encodeURIComponent(fname)
-          + '?mid=' + encodeURIComponent(DECK_MSG_ID)
-          + '&tg_id=' + encodeURIComponent(USER_TG_ID);
-        if (TOKEN) u += '&t=' + encodeURIComponent(TOKEN);
-        if (retryAttempt) u += '&r=' + retryAttempt + '_' + Date.now();
-        return u;
+      function imgUrl(fname) {
+        return '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
       }
 
       async function fetchSlideBlob(idx, updateBadge) {
@@ -1505,7 +1437,6 @@ WEB_TEMPLATE = """<!doctype html>
             const resp = await fetch(imgUrl(fname), { credentials: 'same-origin' });
             if (!resp.ok) return null;
             const blob = await resp.blob();
-            if (!blob || blob.size < 64) return null;
             await putToPhoneDB(cacheKey, blob);
             if (updateBadge) {
               document.getElementById('cacheStatus').textContent = '📥 Yuklandi va telefon keshiga saqlandi';
@@ -1521,53 +1452,17 @@ WEB_TEMPLATE = """<!doctype html>
         return inflight[cacheKey];
       }
 
-      function loadImageFromBlob(blob) {
-        return new Promise((resolve, reject) => {
-          const url = URL.createObjectURL(blob);
-          const img = new Image();
-          img.onload = () => {
-            URL.revokeObjectURL(url);
-            resolve(img);
-          };
-          img.onerror = (err) => {
-            URL.revokeObjectURL(url);
-            reject(err);
-          };
-          img.src = url;
-        });
-      }
-
       // ===== 2. TELEFON GPU/CANVAS ORQALI CHIZISH VA WATERMARK BOSISH =====
       async function drawBlobToCanvas(blob) {
         const canvas = document.getElementById('slideCanvas');
         const ctx = canvas.getContext('2d');
-        let source = null;
-        let w = 0, h = 0;
+        const bmp = await createImageBitmap(blob);
 
-        if (typeof createImageBitmap === 'function') {
-          try {
-            const bmp = await createImageBitmap(blob);
-            source = bmp;
-            w = bmp.width;
-            h = bmp.height;
-          } catch (e) {
-            source = null;
-          }
-        }
-        if (!source) {
-          const img = await loadImageFromBlob(blob);
-          source = img;
-          w = img.naturalWidth || img.width;
-          h = img.naturalHeight || img.height;
-        }
-
-        canvas.width = w;
-        canvas.height = h;
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(source, 0, 0);
-        if (source && typeof source.close === 'function') {
-          source.close();
-        }
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
 
         // Telefon GPU'sida piksel darajasida shaxsiy ID watermark chizish
         ctx.save();
@@ -1621,76 +1516,12 @@ WEB_TEMPLATE = """<!doctype html>
             quoteEl.textContent = '«Sabr — insondagi eng go\'zal fazilat.» Navbat bilan yuklanmoqda, biroz kuting...';
           }
         }
-        const imgEl = document.getElementById('slideImg');
-        const canvasEl = document.getElementById('slideCanvas');
-
-        // 1) Agar dastlabki sahifa HTML orqali allaqachon yuklangan bo'lsa, darhol ko'rsatamiz
-        const alreadyLoadedInitial = (
-          imgEl.complete &&
-          imgEl.naturalWidth > 0 &&
-          imgEl.src &&
-          imgEl.src.indexOf(encodeURIComponent(s.image)) !== -1
-        );
-
-        if (alreadyLoadedInitial) {
-          imgEl.style.display = 'block';
-          canvasEl.style.display = 'none';
-          loader.style.display = 'none';
-          document.getElementById('cacheStatus').textContent = '📥 Sahifa tayyor';
-          fetchSlideBlob(curIdx, false);
-        } else if (memBlobCache[DECK_MSG_ID + ':' + s.image]) {
-          try {
-            await drawBlobToCanvas(memBlobCache[DECK_MSG_ID + ':' + s.image]);
-            canvasEl.style.display = 'block';
-            imgEl.style.display = 'none';
-            loader.style.display = 'none';
-            document.getElementById('cacheStatus').textContent = '⚡ Tezkor xotiradan ochildi';
-          } catch (e) {
-            delete memBlobCache[DECK_MSG_ID + ':' + s.image];
-          }
+        loader.style.display = 'flex';
+        const blob = await fetchSlideBlob(curIdx, true);
+        if (blob && curIdx === idx) {
+          await drawBlobToCanvas(blob);
         }
-
-        if (!alreadyLoadedInitial && !memBlobCache[DECK_MSG_ID + ':' + s.image]) {
-          loader.style.display = 'flex';
-          let attempt = 0;
-          const maxAttempts = 5;
-          const tryLoadDirect = () => {
-            if (curIdx !== idx) return;
-            attempt++;
-            imgEl.style.display = 'block';
-            canvasEl.style.display = 'none';
-            imgEl.onload = () => {
-              if (curIdx === idx) {
-                imgEl.style.display = 'block';
-                canvasEl.style.display = 'none';
-                loader.style.display = 'none';
-                document.getElementById('cacheStatus').textContent = '📥 Sahifa tayyor';
-                fetchSlideBlob(curIdx, false);
-              }
-            };
-            imgEl.onerror = async () => {
-              if (curIdx !== idx) return;
-              if (attempt < maxAttempts) {
-                if (titleEl) titleEl.textContent = '⏳ Qayta ulanmoqda (' + attempt + '/' + maxAttempts + ')...';
-                setTimeout(tryLoadDirect, 700 * attempt);
-                return;
-              }
-              let errDetail = 'Serverdan rasm olinmadi.';
-              try {
-                const probe = await fetch(imgUrl(s.image, 99), { credentials: 'same-origin' });
-                if (!probe.ok) {
-                  const txt = await probe.text();
-                  errDetail = 'Xato kodi: ' + probe.status + (txt ? (' (' + txt.slice(0, 80) + ')') : '');
-                }
-              } catch (e) {}
-              if (titleEl) titleEl.textContent = '⚠️ Sahifa yuklanmadi';
-              if (quoteEl) quoteEl.textContent = errDetail + ' — Botda /sync bosib qayta kiring.';
-              document.getElementById('cacheStatus').textContent = '⚠️ ' + errDetail;
-            };
-            imgEl.src = imgUrl(s.image, attempt === 1 ? 0 : attempt);
-          };
-          tryLoadDirect();
-        }
+        loader.style.display = 'none';
 
         // Qo'shni sahifalarni orqa fonda telefon xotirasiga oldindan yuklab qo'yish
         fetchSlideBlob(curIdx + 1, false);
@@ -1929,20 +1760,9 @@ def web_deck(msg_id: int):
 @app.route("/img/<path:filename>")
 def web_img(filename: str):
     token = request.args.get("t", "")
-    try:
-        tg_hint = int(request.args.get("tg_id", "0"))
-    except ValueError:
-        tg_hint = 0
-    u, err = authorize_web_user(token, tg_hint)
+    u, err = authorize_web_user(token)
     if u is None:
-        # Agar token eskirgan bo'lsa ham, ro'yxatdan o'tgan va bloklanmagan foydalanuvchi uchun rasmni ochamiz
-        if tg_hint > 0:
-            st_fb = load_state()
-            u_fb = st_fb.get("users", {}).get(str(tg_hint))
-            if u_fb and not u_fb.get("blocked"):
-                u = u_fb
-    if u is None:
-        return f"Forbidden: {err}", 403
+        return "Forbidden", 403
 
     raw = get_mem_image_lru(filename)
 
@@ -1951,24 +1771,13 @@ def web_img(filename: str):
             mid = int(request.args.get("mid", "0"))
         except ValueError:
             mid = 0
-        if mid > 0:
-            is_adm = (int(u["tg_id"]) == ADMIN_ID)
-            if hydrate_deck_images_if_needed(mid, is_admin_req=is_adm):
-                raw = get_mem_image_lru(filename)
-            if not raw:
-                d_obj = get_deck_by_msg_id(mid)
-                if d_obj is not None:
-                    with mem_lock:
-                        _drop_deck_images_unlocked(d_obj)
-                    if hydrate_deck_images_if_needed(mid, is_admin_req=is_adm):
-                        raw = get_mem_image_lru(filename)
+        if mid > 0 and hydrate_deck_images_if_needed(mid, is_admin_req=(int(u["tg_id"]) == ADMIN_ID)):
+            raw = get_mem_image_lru(filename)
 
     if not raw:
         return "Not found", 404
-    mime = "image/webp" if filename.lower().endswith(".webp") else "image/jpeg"
-    resp = Response(raw, mimetype=mime)
-    resp.headers["Cache-Control"] = "no-store, max-age=0"
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp = Response(raw, mimetype="image/webp")
+    resp.headers["Cache-Control"] = "private, max-age=86400"
     return resp
 
 
@@ -2053,13 +1862,6 @@ def user_reply_kb() -> ReplyKeyboardMarkup:
     return kb
 
 
-def web_button(text: str, url: str) -> InlineKeyboardButton:
-    """Telegram web_app tugmasi faqat HTTPS qabul qiladi; HTTP bo'lsa oddiy havola tugmasi."""
-    if url.startswith("https://"):
-        return InlineKeyboardButton(text, web_app=WebAppInfo(url=url))
-    return InlineKeyboardButton(text, url=url)
-
-
 def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
     decks = load_decks()
     kb = InlineKeyboardMarkup(row_width=1)
@@ -2076,9 +1878,9 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
 
         if is_admin or msg_id in unlocked:
             kb.add(
-                web_button(
+                InlineKeyboardButton(
                     f"✅ {icon} {idx + 1}. {d['title']}{tag} ({cnt} bet)",
-                    make_deck_link(tg_id, msg_id, 0)
+                    web_app=WebAppInfo(url=make_deck_link(tg_id, msg_id, 0))
                 )
             )
         else:
@@ -2130,24 +1932,12 @@ def send_lessons_menu(chat_id: int, u: dict):
             f"Kerakli darsni tanlang:"
         )
 
-    try:
-        bot.send_message(
-            chat_id,
-            header,
-            reply_markup=lessons_inline_kb(u),
-            parse_mode="Markdown"
-        )
-    except Exception as e:
-        # Tugmali xabar rad etilsa (masalan 127.0.0.1 havolasi), jim qolmaymiz
-        print(f"[Lessons menu error]: {e}")
-        tg_id = int(u["tg_id"])
-        unlocked = {int(x) for x in u.get("unlocked_decks", [])}
-        lines = [
-            f"{i}. {d['title']}\n{make_deck_link(tg_id, int(d['msg_id']), 0)}"
-            for i, d in enumerate(decks, start=1)
-            if tg_id == ADMIN_ID or int(d["msg_id"]) in unlocked
-        ]
-        bot.send_message(chat_id, "📚 Darslar:\n\n" + ("\n\n".join(lines) or "Ochilgan dars yo'q.")[:3900])
+    bot.send_message(
+        chat_id,
+        header,
+        reply_markup=lessons_inline_kb(u),
+        parse_mode="Markdown"
+    )
 
 
 def ensure_registered(message) -> dict | None:
@@ -2812,9 +2602,9 @@ def on_callback(call):
         link = make_deck_link(tg_id, msg_id, 0)
         open_kb = InlineKeyboardMarkup(row_width=1)
         open_kb.add(
-            web_button(
+            InlineKeyboardButton(
                 f"📖 {deck['title']} — Mini App'da ochish",
-                link
+                web_app=WebAppInfo(url=link)
             )
         )
         bot.send_message(
