@@ -1321,7 +1321,8 @@ WEB_TEMPLATE = """<!doctype html>
           <div class="loader-title" id="loaderTitle">⏳ Yuklanmoqda...</div>
           <div class="loader-quote" id="loaderQuote">«Sabr — insondagi eng go'zal fazilat.» Navbat bilan tayyorlanmoqda, biroz kuting...</div>
         </div>
-        <canvas id="slideCanvas" class="viewer-canvas"></canvas>
+        <img id="slideImg" class="viewer-canvas" alt="Dars sahifasi" draggable="false" />
+        <canvas id="slideCanvas" class="viewer-canvas" style="display:none;"></canvas>
         <div class="wm-layer" aria-hidden="true">
           {% for _ in range(12) %}
             <div class="wm-tag">ID:{{ user_uid }}</div>
@@ -1553,22 +1554,44 @@ WEB_TEMPLATE = """<!doctype html>
             quoteEl.textContent = '«Sabr — insondagi eng go\'zal fazilat.» Navbat bilan yuklanmoqda, biroz kuting...';
           }
         }
+        const imgEl = document.getElementById('slideImg');
+        const canvasEl = document.getElementById('slideCanvas');
         loader.style.display = 'flex';
-        try {
-          const blob = await fetchSlideBlob(curIdx, true);
-          if (blob && curIdx === idx) {
-            await drawBlobToCanvas(blob);
+
+        const cachedBlob = await getFromPhoneDB(DECK_MSG_ID + ':' + s.image);
+        if (cachedBlob && curIdx === idx) {
+          try {
+            await drawBlobToCanvas(cachedBlob);
+            canvasEl.style.display = 'block';
+            imgEl.style.display = 'none';
             loader.style.display = 'none';
-          } else if (curIdx === idx) {
-            if (titleEl) titleEl.textContent = '⚠️ Sahifa yuklanmadi';
-            if (quoteEl) quoteEl.textContent = 'Serverdan rasm olinmadi. Qayta urinib ko\'ring yoki sahifani yangilang.';
-            document.getElementById('cacheStatus').textContent = '⚠️ Rasm yuklanmadi';
+            document.getElementById('cacheStatus').textContent = '⚡ Keshdan ochildi (0 KB trafik)';
+          } catch (e) {
+            canvasEl.style.display = 'none';
+            imgEl.style.display = 'block';
           }
-        } catch (err) {
-          if (curIdx === idx) {
-            if (titleEl) titleEl.textContent = '⚠️ Tasvirni ochishda xatolik';
-            if (quoteEl) quoteEl.textContent = String(err && err.message ? err.message : 'Qayta urinib ko\'ring');
-          }
+        }
+
+        if (!cachedBlob || imgEl.style.display !== 'none') {
+          const directUrl = imgUrl(s.image);
+          imgEl.onload = () => {
+            if (curIdx === idx) {
+              imgEl.style.display = 'block';
+              canvasEl.style.display = 'none';
+              loader.style.display = 'none';
+              document.getElementById('cacheStatus').textContent = '📥 Sahifa tayyor';
+            }
+          };
+          imgEl.onerror = () => {
+            if (curIdx === idx) {
+              if (titleEl) titleEl.textContent = '⚠️ Sahifa yuklanmadi';
+              if (quoteEl) quoteEl.textContent = 'Serverdan rasm olinmadi. Yangilash tugmasini bosing.';
+              document.getElementById('cacheStatus').textContent = '⚠️ Rasm yuklanmadi';
+            }
+          };
+          imgEl.src = directUrl;
+          // Orqa fonda IndexedDB keshiga saqlab qo'yamiz
+          fetchSlideBlob(curIdx, false);
         }
 
         // Qo'shni sahifalarni orqa fonda telefon xotirasiga oldindan yuklab qo'yish
@@ -1835,7 +1858,8 @@ def web_img(filename: str):
     if not raw:
         return "Not found", 404
     resp = Response(raw, mimetype="image/webp")
-    resp.headers["Cache-Control"] = "private, max-age=86400"
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    resp.headers["Access-Control-Allow-Origin"] = "*"
     return resp
 
 
