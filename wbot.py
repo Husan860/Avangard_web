@@ -58,10 +58,10 @@ SECRET_KEY = os.getenv("SECRET_KEY", "") or (
     hashlib.sha256((BOT_TOKEN + ":avangard_web_secret_v1").encode("utf-8")).hexdigest()[:48]
     if BOT_TOKEN else secrets.token_hex(24)
 )
-MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "45"))  # Server RAM himoyasi (LRU limit, bepul 512MB RAM uchun mos)
-MAX_RAM_MB = int(os.getenv("MAX_RAM_MB", "360"))          # Jarayon RAM chegarasi (MB, 512MB bepul tarifdan oshmasligi uchun)
-MAX_CPU_PCT = float(os.getenv("MAX_CPU_PCT", "78.0"))     # Maksimal CPU yuklama foizi (%)
-MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "1"))  # Bir vaqtning o'zida og'ir vazifalar soni (navbat bilan)
+MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "180"))  # Kengaytirilgan RAM rasm keshi
+MAX_RAM_MB = int(os.getenv("MAX_RAM_MB", "460"))          # Kengaytirilgan RAM chegarasi (MB)
+MAX_CPU_PCT = float(os.getenv("MAX_CPU_PCT", "92.0"))     # Kengaytirilgan CPU yuklama chegarasi (%)
+MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "4"))  # Bir vaqtning o'zida 4 tagacha parallel oqim
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
@@ -441,13 +441,13 @@ def put_mem_image(img: Image.Image, key_base: str) -> str:
             img = bg
         else:
             img = img.convert("RGB")
-    max_w = 1280
+    max_w = 1600
     if img.width > max_w:
         ratio = max_w / float(img.width)
         new_h = max(1, int(img.height * ratio))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=84, optimize=True)
+    img.save(buf, "JPEG", quality=88, optimize=True)
     raw = buf.getvalue()
     key = f"{key_base}.jpg"
     try:
@@ -599,6 +599,7 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
     if slides:
         if all(get_mem_image_lru(s.get("image", "")) is not None for s in slides):
             return True
+        # Eski .webp yozuvlari bo'lsa, kanaldan yangi .jpg formatda qayta yuklashga ruxsat beramiz
 
     with PriorityTaskSlot(is_admin_req=is_admin_req, tag=f"hydrate_{msg_id}"), hydration_lock:
         deck = get_deck_by_msg_id(msg_id)
@@ -1360,7 +1361,10 @@ WEB_TEMPLATE = """<!doctype html>
           <div class="loader-title" id="loaderTitle">⏳ Yuklanmoqda...</div>
           <div class="loader-quote" id="loaderQuote">«Sabr — insondagi eng go'zal fazilat.» Navbat bilan tayyorlanmoqda, biroz kuting...</div>
         </div>
-        <img id="slideImg" class="viewer-canvas" alt="Dars sahifasi" draggable="false" />
+        <img id="slideImg" class="viewer-canvas"
+             src="/img/{{ slide.image }}?mid={{ deck.msg_id }}&tg_id={{ user_tg_id }}&t={{ token }}"
+             onload="document.getElementById('loaderPill').style.display='none'; document.getElementById('cacheStatus').textContent='📥 Sahifa tayyor';"
+             alt="Dars sahifasi" draggable="false" />
         <canvas id="slideCanvas" class="viewer-canvas" style="display:none;"></canvas>
         <div class="wm-layer" aria-hidden="true">
           {% for _ in range(12) %}
@@ -1388,21 +1392,34 @@ WEB_TEMPLATE = """<!doctype html>
       // ===== 1. TELEFON BRAUZER XOTIRASI (IndexedDB) =====
       const DB_NAME = 'lesson_client_cache_v1';
       const STORE_NAME = 'slides';
-      const MAX_PHONE_ITEMS = 120;
+      const MAX_PHONE_ITEMS = 300;
 
       function openPhoneDB() {
         return new Promise((resolve) => {
           if (!window.indexedDB) return resolve(null);
-          const req = indexedDB.open(DB_NAME, 1);
-          req.onupgradeneeded = (e) => {
-            const db = e.target.result;
-            if (!db.objectStoreNames.contains(STORE_NAME)) {
-              const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-              st.createIndex('ts', 'ts', { unique: false });
+          let done = false;
+          const finish = (val) => {
+            if (!done) {
+              done = true;
+              resolve(val);
             }
           };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
+          setTimeout(() => finish(null), 1200);
+          try {
+            const req = indexedDB.open(DB_NAME, 1);
+            req.onupgradeneeded = (e) => {
+              const db = e.target.result;
+              if (!db.objectStoreNames.contains(STORE_NAME)) {
+                const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+                st.createIndex('ts', 'ts', { unique: false });
+              }
+            };
+            req.onsuccess = () => finish(req.result);
+            req.onerror = () => finish(null);
+            req.onblocked = () => finish(null);
+          } catch (err) {
+            finish(null);
+          }
         });
       }
 
@@ -1601,28 +1618,37 @@ WEB_TEMPLATE = """<!doctype html>
         }
         const imgEl = document.getElementById('slideImg');
         const canvasEl = document.getElementById('slideCanvas');
-        loader.style.display = 'flex';
 
-        let loadedFromCache = false;
-        const cachedBlob = await getFromPhoneDB(DECK_MSG_ID + ':' + s.image);
-        if (cachedBlob && cachedBlob.size > 100 && curIdx === idx) {
+        // 1) Agar dastlabki sahifa HTML orqali allaqachon yuklangan bo'lsa, darhol ko'rsatamiz
+        const alreadyLoadedInitial = (
+          imgEl.complete &&
+          imgEl.naturalWidth > 0 &&
+          imgEl.src &&
+          imgEl.src.indexOf(encodeURIComponent(s.image)) !== -1
+        );
+
+        if (alreadyLoadedInitial) {
+          imgEl.style.display = 'block';
+          canvasEl.style.display = 'none';
+          loader.style.display = 'none';
+          document.getElementById('cacheStatus').textContent = '📥 Sahifa tayyor';
+          fetchSlideBlob(curIdx, false);
+        } else if (memBlobCache[DECK_MSG_ID + ':' + s.image]) {
           try {
-            await drawBlobToCanvas(cachedBlob);
+            await drawBlobToCanvas(memBlobCache[DECK_MSG_ID + ':' + s.image]);
             canvasEl.style.display = 'block';
             imgEl.style.display = 'none';
             loader.style.display = 'none';
-            loadedFromCache = true;
-            document.getElementById('cacheStatus').textContent = '⚡ Keshdan ochildi (0 KB trafik)';
+            document.getElementById('cacheStatus').textContent = '⚡ Tezkor xotiradan ochildi';
           } catch (e) {
             delete memBlobCache[DECK_MSG_ID + ':' + s.image];
-            canvasEl.style.display = 'none';
-            imgEl.style.display = 'block';
           }
         }
 
-        if (!loadedFromCache) {
+        if (!alreadyLoadedInitial && !memBlobCache[DECK_MSG_ID + ':' + s.image]) {
+          loader.style.display = 'flex';
           let attempt = 0;
-          const maxAttempts = 3;
+          const maxAttempts = 5;
           const tryLoadDirect = () => {
             if (curIdx !== idx) return;
             attempt++;
@@ -1641,7 +1667,7 @@ WEB_TEMPLATE = """<!doctype html>
               if (curIdx !== idx) return;
               if (attempt < maxAttempts) {
                 if (titleEl) titleEl.textContent = '⏳ Qayta ulanmoqda (' + attempt + '/' + maxAttempts + ')...';
-                setTimeout(tryLoadDirect, 900 * attempt);
+                setTimeout(tryLoadDirect, 700 * attempt);
                 return;
               }
               let errDetail = 'Serverdan rasm olinmadi.';
@@ -1649,14 +1675,14 @@ WEB_TEMPLATE = """<!doctype html>
                 const probe = await fetch(imgUrl(s.image, 99), { credentials: 'same-origin' });
                 if (!probe.ok) {
                   const txt = await probe.text();
-                  errDetail = 'Xato kodi: ' + probe.status + (txt ? (' (' + txt.slice(0, 60) + ')') : '');
+                  errDetail = 'Xato kodi: ' + probe.status + (txt ? (' (' + txt.slice(0, 80) + ')') : '');
                 }
               } catch (e) {}
               if (titleEl) titleEl.textContent = '⚠️ Sahifa yuklanmadi';
               if (quoteEl) quoteEl.textContent = errDetail + ' — Botda /sync bosib qayta kiring.';
               document.getElementById('cacheStatus').textContent = '⚠️ ' + errDetail;
             };
-            imgEl.src = imgUrl(s.image, attempt);
+            imgEl.src = imgUrl(s.image, attempt === 1 ? 0 : attempt);
           };
           tryLoadDirect();
         }
@@ -1903,6 +1929,13 @@ def web_img(filename: str):
     except ValueError:
         tg_hint = 0
     u, err = authorize_web_user(token, tg_hint)
+    if u is None:
+        # Agar token eskirgan bo'lsa ham, ro'yxatdan o'tgan va bloklanmagan foydalanuvchi uchun rasmni ochamiz
+        if tg_hint > 0:
+            st_fb = load_state()
+            u_fb = st_fb.get("users", {}).get(str(tg_hint))
+            if u_fb and not u_fb.get("blocked"):
+                u = u_fb
     if u is None:
         return f"Forbidden: {err}", 403
 
