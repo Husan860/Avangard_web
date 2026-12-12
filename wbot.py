@@ -16,9 +16,8 @@ from telebot.types import (
     InlineKeyboardButton,
     ReplyKeyboardMarkup,
     KeyboardButton,
-    ReplyKeyboardRemove,
 )
-from flask import Flask, send_from_directory, render_template_string, redirect, url_for, request, jsonify
+from flask import Flask, Response, render_template_string, redirect, url_for, request, jsonify
 from PIL import Image, ImageDraw, ImageFont
 
 try:
@@ -50,23 +49,22 @@ RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-IMG_DIR = os.path.join(BASE_DIR, "slides_img")
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
-SLIDES_FILE = os.path.join(BASE_DIR, "slides_db.json")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 
-os.makedirs(IMG_DIR, exist_ok=True)
 os.makedirs(TMP_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
 
-file_lock = threading.Lock()
+# ==================== IN-MEMORY CHANNEL STORAGE (NO DISK SLIDE DB) ====================
+# Darslar va slayd rasmlari diskda (slides_db.json / slides_img) saqlanmaydi —
+# faqat CHANNEL_ID maxfiy kanaldan yuklangan postlar RAM xotirada saqlanadi.
+MEM_DECKS = []      # [{"msg_id": int, "title": str, "file_name": str, "doc_type": str, "slides": [{"title": str, "image": str, "caption": str}]}]
+MEM_IMAGES = {}     # key -> bytes (WEBP)
+mem_lock = threading.Lock()
 state_lock = threading.Lock()
 user_steps = {}
-
-_decks_cache = None
-_decks_mtime = 0.0
 
 
 def get_local_ip() -> str:
@@ -190,6 +188,94 @@ def make_deck_link(tg_id: int, deck_idx: int, page: int = 0) -> str:
     return f"{base_web_url()}/deck/{deck_idx}?page={page}&t={tok}"
 
 
+# ==================== IN-MEMORY DECK & IMAGE MANAGEMENT ====================
+
+def load_decks() -> list:
+    with mem_lock:
+        return list(MEM_DECKS)
+
+
+def put_mem_image(img: Image.Image, key_base: str) -> str:
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGB")
+    max_w = 1360
+    if img.width > max_w:
+        ratio = max_w / float(img.width)
+        new_h = max(1, int(img.height * ratio))
+        img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "WEBP", quality=82, method=4)
+    key = f"{key_base}.webp"
+    with mem_lock:
+        MEM_IMAGES[key] = buf.getvalue()
+    return key
+
+
+def _drop_deck_images_unlocked(deck: dict):
+    for s in deck.get("slides", []):
+        img_key = s.get("image")
+        if img_key:
+            MEM_IMAGES.pop(img_key, None)
+
+
+def remove_deck_by_msg_id(msg_id: int) -> str:
+    """Kanaldan post o'chirilganda (yoki admin /del_deck bilan o'chirganda) xotiradan darhol o'chiradi."""
+    with mem_lock:
+        for i, d in enumerate(MEM_DECKS):
+            if int(d.get("msg_id", 0)) == int(msg_id):
+                removed = MEM_DECKS.pop(i)
+                _drop_deck_images_unlocked(removed)
+                return removed.get("title", "")
+    return ""
+
+
+def verify_channel_posts_alive():
+    """
+    Telegram Bot API forwardMessage / copyMessage + deleteMessage usuli orqali
+    kanaldagi post hali mavjud yoki o'chirilganini tekshiradi.
+    O'chirilgan postlar darhol xotiradan olib tashlanadi.
+    """
+    if not CHANNEL_ID or not ADMIN_ID:
+        return 0
+    decks = load_decks()
+    if not decks:
+        return 0
+
+    removed_cnt = 0
+    for d in decks:
+        msg_id = int(d.get("msg_id", 0))
+        if msg_id <= 0:
+            continue
+        try:
+            # Xabarni tekshirish uchun admin chatga nusxa olib darhol o'chiramiz (silent)
+            copied = bot.copy_message(
+                chat_id=ADMIN_ID,
+                from_chat_id=CHANNEL_ID,
+                message_id=msg_id,
+                disable_notification=True
+            )
+            try:
+                bot.delete_message(ADMIN_ID, copied.message_id)
+            except Exception:
+                pass
+        except Exception as e:
+            err_txt = str(e).lower()
+            if "message to copy not found" in err_txt or "message_id_invalid" in err_txt or "message not found" in err_txt:
+                if remove_deck_by_msg_id(msg_id):
+                    removed_cnt += 1
+    return removed_cnt
+
+
+def channel_sync_loop():
+    """Har 5 daqiqada kanaldagi postlar o'chirilmaganini tekshirib turadi."""
+    while True:
+        time.sleep(300)
+        try:
+            verify_channel_posts_alive()
+        except Exception as e:
+            print(f"[Channel sync loop error]: {e}")
+
+
 # ==================== IMAGE & FONT HELPERS ====================
 
 def get_font(size: int = 26, bold: bool = False):
@@ -234,20 +320,7 @@ def wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> li
     return result
 
 
-def optimize_and_save_image(img: Image.Image, out_path_no_ext: str) -> str:
-    if img.mode not in ("RGB", "RGBA"):
-        img = img.convert("RGB")
-    max_w = 1440
-    if img.width > max_w:
-        ratio = max_w / float(img.width)
-        new_h = max(1, int(img.height * ratio))
-        img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
-    webp_path = f"{out_path_no_ext}.webp"
-    img.save(webp_path, "WEBP", quality=84, method=4)
-    return webp_path
-
-
-def render_text_slide_webp(title: str, body: str, out_base: str, page_num: int = 1, total_pages: int = 1) -> str:
+def render_text_slide_webp(title: str, body: str, key_base: str, page_num: int = 1, total_pages: int = 1) -> str:
     W, H = 1280, 720
     img = Image.new("RGB", (W, H), color=(248, 250, 252))
     draw = ImageDraw.Draw(img)
@@ -274,7 +347,7 @@ def render_text_slide_webp(title: str, body: str, out_base: str, page_num: int =
     draw.line([(32, H - 48), (W - 32, H - 48)], fill=(203, 213, 225), width=2)
     draw.text((32, H - 38), "Web Slayd Ko'ruvchi • Avangard", fill=(100, 116, 139), font=meta_font)
 
-    return optimize_and_save_image(img, out_base)
+    return put_mem_image(img, key_base)
 
 
 # ==================== ORIGINAL BACKGROUND / DESIGN CONVERTERS ====================
@@ -372,37 +445,6 @@ def convert_to_pdf_native(file_path: str, ext: str, prefix: str) -> str:
     return ""
 
 
-def load_decks() -> list:
-    global _decks_cache, _decks_mtime
-    with file_lock:
-        if not os.path.exists(SLIDES_FILE):
-            with open(SLIDES_FILE, "w", encoding="utf-8") as f:
-                json.dump([], f, ensure_ascii=False, indent=2)
-            _decks_cache = []
-            _decks_mtime = os.path.getmtime(SLIDES_FILE)
-            return []
-        try:
-            mtime = os.path.getmtime(SLIDES_FILE)
-            if _decks_cache is not None and mtime == _decks_mtime:
-                return _decks_cache
-            with open(SLIDES_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                _decks_cache = data if isinstance(data, list) else []
-                _decks_mtime = mtime
-                return _decks_cache
-        except Exception:
-            return _decks_cache or []
-
-
-def save_decks(decks: list):
-    global _decks_cache, _decks_mtime
-    with file_lock:
-        with open(SLIDES_FILE, "w", encoding="utf-8") as f:
-            json.dump(decks, f, ensure_ascii=False, indent=2)
-        _decks_cache = decks
-        _decks_mtime = os.path.getmtime(SLIDES_FILE)
-
-
 def clean_topic_name(raw: str) -> str:
     name = (raw or "").strip()
     for prefix in ("mavzu:", "dars:", "bo'lim:", "bolim:", "topic:"):
@@ -468,43 +510,49 @@ def parse_topic_meta(raw_text: str, fallback_topic: str):
     return topic_title, note
 
 
-def add_slides_to_topic(topic_title: str, new_pages: list, file_name: str = "", doc_type: str = ""):
-    decks = list(load_decks())
-    target = None
-    for d in decks:
-        if d.get("title", "").strip().lower() == topic_title.strip().lower():
-            target = d
-            break
-    if target is None:
-        target = {
-            "title": topic_title,
-            "file_name": file_name or topic_title,
-            "doc_type": doc_type,
-            "slides": []
-        }
-        decks.append(target)
-    else:
-        if file_name:
-            target["file_name"] = file_name
-        if doc_type:
-            target["doc_type"] = doc_type
+def add_slides_to_topic(topic_title: str, new_pages: list, msg_id: int = 0, file_name: str = "", doc_type: str = ""):
+    with mem_lock:
+        target = None
+        for d in MEM_DECKS:
+            if d.get("title", "").strip().lower() == topic_title.strip().lower():
+                target = d
+                break
 
-    for p in new_pages:
-        rel_img = os.path.basename(p["image"])
-        target["slides"].append({
-            "title": p.get("title", "Sahifa"),
-            "image": rel_img,
-            "caption": p.get("caption", "")
-        })
+        slides_data = [
+            {
+                "title": p.get("title", "Sahifa"),
+                "image": p["image"],
+                "caption": p.get("caption", "")
+            }
+            for p in new_pages
+        ]
 
-    save_decks(decks)
-    return len(target["slides"])
+        if target is None:
+            target = {
+                "msg_id": int(msg_id),
+                "title": topic_title,
+                "file_name": file_name or topic_title,
+                "doc_type": doc_type,
+                "slides": slides_data
+            }
+            MEM_DECKS.append(target)
+        else:
+            # Bir xil mavzu qayta yuklansa, eskisini xotiradan o'chirib yangisiga almashtiradi
+            _drop_deck_images_unlocked(target)
+            target["msg_id"] = int(msg_id)
+            target["slides"] = slides_data
+            if file_name:
+                target["file_name"] = file_name
+            if doc_type:
+                target["doc_type"] = doc_type
+
+        return len(target["slides"])
 
 
 def process_pdf(file_path: str, prefix: str, topic_title: str) -> list:
     pages = []
     if fitz is None:
-        out = render_text_slide_webp(topic_title, "pymupdf (fitz) kutubxonasi o'rnatilmagan.", os.path.join(IMG_DIR, f"{prefix}_err"))
+        out = render_text_slide_webp(topic_title, "pymupdf (fitz) kutubxonasi o'rnatilmagan.", f"{prefix}_err")
         return [{"title": topic_title, "image": out}]
 
     doc = fitz.open(file_path)
@@ -512,7 +560,7 @@ def process_pdf(file_path: str, prefix: str, topic_title: str) -> list:
     for i, page in enumerate(doc):
         pix = page.get_pixmap(dpi=135)
         pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        out = optimize_and_save_image(pil_img, os.path.join(IMG_DIR, f"{prefix}_p{i+1}"))
+        out = put_mem_image(pil_img, f"{prefix}_p{i+1}")
         pages.append({"title": f"{topic_title} — {i+1}/{total}-bet", "image": out})
     doc.close()
     return pages
@@ -530,7 +578,7 @@ def process_pptx(file_path: str, prefix: str, topic_title: str) -> list:
 
     pages = []
     if Presentation is None:
-        out = render_text_slide_webp(topic_title, "python-pptx kutubxonasi o'rnatilmagan.", os.path.join(IMG_DIR, f"{prefix}_err"))
+        out = render_text_slide_webp(topic_title, "python-pptx kutubxonasi o'rnatilmagan.", f"{prefix}_err")
         return [{"title": topic_title, "image": out}]
 
     prs = Presentation(file_path)
@@ -549,7 +597,7 @@ def process_pptx(file_path: str, prefix: str, topic_title: str) -> list:
                 except Exception:
                     pass
 
-        out_base = os.path.join(IMG_DIR, f"{prefix}_s{idx+1}")
+        out_base = f"{prefix}_s{idx+1}"
         slide_title = texts[0] if texts else f"{topic_title} — Slayd {idx+1}"
         body_txt = "\n\n".join(texts[1:]) if len(texts) > 1 else ("\n\n".join(texts) if texts else "")
 
@@ -568,7 +616,7 @@ def process_pptx(file_path: str, prefix: str, topic_title: str) -> list:
                         break
                     draw.text((48, y), line, fill=(241, 245, 249), font=b_font)
                     y += 34
-            out = optimize_and_save_image(canvas, out_base)
+            out = put_mem_image(canvas, out_base)
         else:
             out = render_text_slide_webp(slide_title, body_txt or "Slayd tasviri", out_base, idx + 1, max(1, total))
 
@@ -588,7 +636,7 @@ def process_docx(file_path: str, prefix: str, topic_title: str) -> list:
 
     pages = []
     if docx is None:
-        out = render_text_slide_webp(topic_title, "python-docx kutubxonasi o'rnatilmagan.", os.path.join(IMG_DIR, f"{prefix}_err"))
+        out = render_text_slide_webp(topic_title, "python-docx kutubxonasi o'rnatilmagan.", f"{prefix}_err")
         return [{"title": topic_title, "image": out}]
 
     d = docx.Document(file_path)
@@ -610,7 +658,7 @@ def process_docx(file_path: str, prefix: str, topic_title: str) -> list:
 
     total = len(chunks)
     for i, ch in enumerate(chunks):
-        out = render_text_slide_webp(f"{topic_title} ({i+1}/{total})", ch, os.path.join(IMG_DIR, f"{prefix}_doc{i+1}"), i + 1, total)
+        out = render_text_slide_webp(f"{topic_title} ({i+1}/{total})", ch, f"{prefix}_doc{i+1}", i + 1, total)
         pages.append({"title": f"{topic_title} — {i+1}/{total}", "image": out})
     return pages
 
@@ -627,7 +675,7 @@ def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
 
     pages = []
     if openpyxl is None:
-        out = render_text_slide_webp(topic_title, "openpyxl kutubxonasi o'rnatilmagan.", os.path.join(IMG_DIR, f"{prefix}_err"))
+        out = render_text_slide_webp(topic_title, "openpyxl kutubxonasi o'rnatilmagan.", f"{prefix}_err")
         return [{"title": topic_title, "image": out}]
 
     wb = openpyxl.load_workbook(file_path, data_only=True)
@@ -641,7 +689,7 @@ def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
             if any(vals):
                 rows_txt.append(" | ".join(vals[:8]))
         body = "\n".join(rows_txt) if rows_txt else "Bo'sh jadval varag'i."
-        out = render_text_slide_webp(f"{topic_title} — {s_name}", body, os.path.join(IMG_DIR, f"{prefix}_xl{i+1}"), i + 1, max(1, total))
+        out = render_text_slide_webp(f"{topic_title} — {s_name}", body, f"{prefix}_xl{i+1}", i + 1, max(1, total))
         pages.append({"title": f"{s_name} ({i+1}/{max(1, total)})", "image": out})
     wb.close()
     return pages
@@ -932,7 +980,11 @@ def web_img(filename: str):
     u, err = authorize_web_user(token)
     if u is None:
         return "Forbidden", 403
-    resp = send_from_directory(IMG_DIR, filename)
+    with mem_lock:
+        raw = MEM_IMAGES.get(filename)
+    if not raw:
+        return "Not found", 404
+    resp = Response(raw, mimetype="image/webp")
     resp.headers["Cache-Control"] = "private, max-age=3600"
     return resp
 
@@ -948,7 +1000,6 @@ def detect_uid_from_image(image_bytes: bytes) -> list:
     found = set()
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        # 1) Agar pytesseract o'rnatilgan bo'lsa, rasmni tekshirish
         try:
             import pytesseract
             gray = img.convert("L")
@@ -983,7 +1034,6 @@ def phone_request_kb() -> ReplyKeyboardMarkup:
     return kb
 
 
-
 def is_red_dot_active() -> bool:
     st = load_state()
     return bool(st.get("red_button_active", False))
@@ -1001,6 +1051,7 @@ def _red_dot_label(active: bool = None) -> str:
     if active is None:
         active = is_red_dot_active()
     return "🔴 Qizil tugma: YONIQ" if active else "🔴 Qizil tugma: O'CHIQ"
+
 
 def admin_reply_kb() -> ReplyKeyboardMarkup:
     kb = ReplyKeyboardMarkup(resize_keyboard=True)
@@ -1052,6 +1103,8 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
 
 
 def send_lessons_menu(chat_id: int, u: dict):
+    # Avval kanaldagi o'chirilgan postlarni tekshirib, o'chganlarini ro'yxatdan chiqaramiz
+    verify_channel_posts_alive()
     decks = load_decks()
     quota = int(u.get("quota", 2))
     unlocked_cnt = len(u.get("unlocked_decks", []))
@@ -1062,7 +1115,7 @@ def send_lessons_menu(chat_id: int, u: dict):
     if not decks:
         bot.send_message(
             chat_id,
-            f"🆔 Sizning ID: `{uid}`\n📚 Hozircha darslar yuklanmagan.",
+            f"🆔 Sizning ID: `{uid}`\n📚 Hozircha kanalda faol darslar mavjud emas.",
             parse_mode="Markdown"
         )
         return
@@ -1220,6 +1273,45 @@ def is_admin(message) -> bool:
     return message.from_user and message.from_user.id == ADMIN_ID
 
 
+@bot.message_handler(commands=["sync"])
+def cmd_sync_channel(message):
+    if not is_admin(message):
+        return
+    removed = verify_channel_posts_alive()
+    decks = load_decks()
+    bot.send_message(
+        message.chat.id,
+        f"🔄 **Kanal bilan sinxronlandi!**\n"
+        f"🗑 O'chirilgan darslar: **{removed} ta**\n"
+        f"📚 Faol darslar: **{len(decks)} ta**",
+        parse_mode="Markdown"
+    )
+
+
+@bot.message_handler(commands=["del_deck"])
+def cmd_del_deck(message):
+    if not is_admin(message):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    decks = load_decks()
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        lines = ["🗑 O'chirish uchun raqamni yozing: `/del_deck 1`\n"]
+        for i, d in enumerate(decks, start=1):
+            lines.append(f"{i}. {d.get('title')} ({len(d.get('slides', []))} bet)")
+        bot.send_message(message.chat.id, "\n".join(lines) if decks else "Darslar yo'q.", parse_mode="Markdown")
+        return
+
+    idx = int(parts[1].strip()) - 1
+    if idx < 0 or idx >= len(decks):
+        bot.send_message(message.chat.id, "❌ Bunday raqamli dars topilmadi.")
+        return
+
+    with mem_lock:
+        removed = MEM_DECKS.pop(idx)
+        _drop_deck_images_unlocked(removed)
+    bot.send_message(message.chat.id, f"✅ **{removed.get('title')}** darsi xotiradan o'chirildi.", parse_mode="Markdown")
+
+
 def _promo_count_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=4)
     kb.add(
@@ -1307,7 +1399,7 @@ def admin_stats(message):
         f"📱 Raqam ulashganlar: **{verified_users}**\n"
         f"🎟 Promo olganlar: **{promo_users}**\n"
         f"⛔ Bloklanganlar: **{blocked_users}**\n"
-        f"📚 Yuklangan darslar: **{len(decks)}**\n"
+        f"📚 Kanaldagi faol darslar: **{len(decks)}**\n"
         f"👁 Jami dars ochishlar soni: **{total_views}**\n"
         f"🎫 Ishlatilmagan promo-kodlar: **{active_promos}**",
         parse_mode="Markdown"
@@ -1373,7 +1465,6 @@ def admin_reset_stats_confirm(message):
     )
 
 
-
 def handle_admin_red_dot(message):
     new_state = toggle_red_dot()
     if new_state:
@@ -1402,7 +1493,7 @@ def cmd_red_dot(message):
     handle_admin_red_dot(message)
 
 
-@bot.message_handler(func=lambda m: is_admin(m) and isinstance(m.text, str) and m.text.startswith("🔴 Qizil tugma") or m.text.startswith("🔴 Qizil nuqta"))
+@bot.message_handler(func=lambda m: is_admin(m) and isinstance(m.text, str) and (m.text.startswith("🔴 Qizil tugma") or m.text.startswith("🔴 Qizil nuqta")))
 def btn_red_dot(message):
     handle_admin_red_dot(message)
 
@@ -1447,12 +1538,9 @@ def send_admin_user_inspection(chat_id: int, uid: int):
 def on_private_photo(message):
     if not is_admin(message):
         return
-    step_info = user_steps.get(ADMIN_ID, {})
-    # Admin rasm tashlasa (ayniqsa ID tekshirish rejimida yoki to'g'ridan-to'g'ri)
     file_info = bot.get_file(message.photo[-1].file_id)
     img_bytes = bot.download_file(file_info.file_path)
 
-    # Agar rasm izohida ID yozilgan bo'lsa ham olamiz
     caption_ids = [int(x) for x in re.findall(r"\d{4,7}", message.caption or "")]
     detected_ids = detect_uid_from_image(img_bytes)
     all_ids = sorted(set(caption_ids + detected_ids))
@@ -1571,7 +1659,6 @@ def on_private_text(message):
             send_admin_user_inspection(message.chat.id, int(m.group(0)))
             return
 
-    # Boshqa oddiy matnlarda ro'yxatni ko'rsatish
     u = ensure_registered(message)
     if u is not None:
         send_lessons_menu(message.chat.id, u)
@@ -1669,7 +1756,6 @@ def on_callback(call):
             unlocked.append(deck_idx)
             u_db["unlocked_decks"] = unlocked
 
-        # Statistika yangilash
         u_db["views"] = int(u_db.get("views", 0)) + 1
         u_db["last_active"] = int(time.time())
         st["deck_views"][str(deck_idx)] = int(st["deck_views"].get(str(deck_idx), 0)) + 1
@@ -1698,7 +1784,6 @@ def on_callback(call):
         )
         return
 
-    # Admin callbacks
     if tg_id == ADMIN_ID:
         if data.startswith("promo_cnt:"):
             try:
@@ -1807,7 +1892,6 @@ def on_callback(call):
 
 # ==================== SILENT CHANNEL AUTO-UPLOAD ====================
 
-
 def build_channel_upload_table() -> str:
     decks = load_decks()
     if not decks:
@@ -1851,9 +1935,9 @@ def handle_channel_material_bg(message):
             data = bot.download_file(file_info.file_path)
             topic_title, note = parse_topic_meta(raw_caption, "Kanal rasmlari")
             img = Image.open(io.BytesIO(data)).convert("RGB")
-            out = optimize_and_save_image(img, os.path.join(IMG_DIR, f"p_{message.message_id}"))
+            out = put_mem_image(img, f"p_{message.message_id}")
             pages = [{"title": note or topic_title, "image": out}]
-            add_slides_to_topic(topic_title, pages, file_name=topic_title, doc_type="img")
+            add_slides_to_topic(topic_title, pages, msg_id=message.message_id, file_name=topic_title, doc_type="img")
             notify_admin_channel_table(topic_title, len(pages))
             return
 
@@ -1870,30 +1954,32 @@ def handle_channel_material_bg(message):
             with open(local_doc, "wb") as f:
                 f.write(raw_bytes)
 
-            inside_title = extract_topic_from_doc(local_doc, ext)
-            fallback_topic = file_title or inside_title or "Yangi dars"
-            topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
-
-            prefix = f"d_{message.message_id}"
-            if ext == ".pdf":
-                pages = process_pdf(local_doc, prefix, topic_title)
-            elif ext == ".pptx":
-                pages = process_pptx(local_doc, prefix, topic_title)
-            elif ext == ".docx":
-                pages = process_docx(local_doc, prefix, topic_title)
-            elif ext == ".xlsx":
-                pages = process_xlsx(local_doc, prefix, topic_title)
-            else:
-                out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", os.path.join(IMG_DIR, f"{prefix}_info"))
-                pages = [{"title": fname, "image": out}]
-
-            add_slides_to_topic(topic_title, pages, file_name=fname, doc_type=doc_type)
-            notify_admin_channel_table(topic_title, len(pages))
-
             try:
-                os.remove(local_doc)
-            except Exception:
-                pass
+                inside_title = extract_topic_from_doc(local_doc, ext)
+                fallback_topic = file_title or inside_title or "Yangi dars"
+                topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
+
+                prefix = f"d_{message.message_id}"
+                if ext == ".pdf":
+                    pages = process_pdf(local_doc, prefix, topic_title)
+                elif ext == ".pptx":
+                    pages = process_pptx(local_doc, prefix, topic_title)
+                elif ext == ".docx":
+                    pages = process_docx(local_doc, prefix, topic_title)
+                elif ext == ".xlsx":
+                    pages = process_xlsx(local_doc, prefix, topic_title)
+                else:
+                    out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", f"{prefix}_info")
+                    pages = [{"title": fname, "image": out}]
+
+                add_slides_to_topic(topic_title, pages, msg_id=message.message_id, file_name=fname, doc_type=doc_type)
+                notify_admin_channel_table(topic_title, len(pages))
+            finally:
+                try:
+                    if os.path.exists(local_doc):
+                        os.remove(local_doc)
+                except Exception:
+                    pass
     except Exception as e:
         print(f"[Channel material error]: {e}")
 
@@ -1906,10 +1992,10 @@ def on_channel_material(message):
 
 
 if __name__ == "__main__":
-    load_decks()
     load_state()
+    threading.Thread(target=channel_sync_loop, daemon=True).start()
     t = threading.Thread(target=run_web, daemon=True)
     t.start()
     print(f"Web sahifa ishga tushdi: http://127.0.0.1:{WEB_PORT} (Public/LAN: {base_web_url()})")
-    print("Bot ishga tushdi...")
+    print("Bot ishga tushdi (Faqat CHANNEL_ID maxfiy kanal rejimi)...")
     bot.infinity_polling(allowed_updates=["message", "callback_query", "channel_post"])
