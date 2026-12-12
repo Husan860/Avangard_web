@@ -8,9 +8,15 @@ import hashlib
 import secrets
 import shutil
 import socket
+import gc
+import heapq
 import subprocess
 import threading
 from collections import OrderedDict
+try:
+    import psutil
+except ImportError:
+    psutil = None
 import telebot
 from telebot.types import (
     InlineKeyboardMarkup,
@@ -49,7 +55,10 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
-MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "60"))  # Server RAM himoyasi (LRU limit)
+MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "45"))  # Server RAM himoyasi (LRU limit, bepul 512MB RAM uchun mos)
+MAX_RAM_MB = int(os.getenv("MAX_RAM_MB", "360"))          # Jarayon RAM chegarasi (MB, 512MB bepul tarifdan oshmasligi uchun)
+MAX_CPU_PCT = float(os.getenv("MAX_CPU_PCT", "78.0"))     # Maksimal CPU yuklama foizi (%)
+MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "1"))  # Bir vaqtning o'zida og'ir vazifalar soni (navbat bilan)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
@@ -70,7 +79,165 @@ MEM_IMAGES = OrderedDict()  # key -> bytes (WEBP), LRU tartibida
 mem_lock = threading.Lock()
 state_lock = threading.Lock()
 hydration_lock = threading.Lock()
+channel_lock = threading.Lock()  # Kanalga tashlangan fayllar o'zaro parallel bo'lib serverni bo'g'masligi uchun
 user_steps = {}
+
+# Kanalga birdaniga tashlangan fayllarni (1 -> 2 -> 3...) qat'iy tartibda bittadan qayta ishlash navbati
+_channel_queue = []
+_channel_queue_cond = threading.Condition()
+_channel_worker_started = False
+
+# ==================== PRIORITY QUEUE & FREE-TIER RESOURCE GUARD ====================
+# Ustuvorlik (Priority): 0 = Admin (kutishlarsiz, birinchi), 1 = Oddiy foydalanuvchi (navbatma-navbat)
+_job_heap = []
+_job_seq = 0
+_active_workers = 0
+_queue_cond = threading.Condition()
+_ram_bytes_total = 0
+
+
+def get_process_ram_mb() -> float:
+    if psutil is not None:
+        try:
+            return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+        except Exception:
+            pass
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    with mem_lock:
+        return (_ram_bytes_total / (1024 * 1024)) + 45.0
+
+
+def get_system_cpu_pct() -> float:
+    if psutil is not None:
+        try:
+            return float(psutil.cpu_percent(interval=None))
+        except Exception:
+            pass
+    try:
+        load1, _, _ = os.getloadavg()
+        cpus = os.cpu_count() or 1
+        return min(100.0, (load1 / cpus) * 100.0)
+    except Exception:
+        return 0.0
+
+
+def enforce_memory_budget(force_trim: bool = False):
+    """RAM belgilangan chegaradan oshsa eng eski keshlangan rasmlarni tozalaydi va GC ishga tushiradi."""
+    global _ram_bytes_total
+    ram_mb = get_process_ram_mb()
+    target_limit = MAX_RAM_MB * (0.72 if force_trim else 0.90)
+    with mem_lock:
+        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (ram_mb > target_limit and len(MEM_IMAGES) > 4):
+            _, evicted = MEM_IMAGES.popitem(last=False)
+            _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
+            if len(MEM_IMAGES) > 0:
+                ram_mb -= len(evicted) / (1024 * 1024)
+            else:
+                break
+    if force_trim or get_process_ram_mb() > target_limit:
+        gc.collect()
+
+
+def guard_page_conversion(is_admin_req: bool = True):
+    """Katta hujjat sahifama-sahifa aylantirilayotganda RAM/CPU chegarasidan oshmasligini nazorat qiladi."""
+    ram_mb = get_process_ram_mb()
+    if ram_mb > MAX_RAM_MB * 0.82:
+        enforce_memory_budget(force_trim=True)
+    cpu_pct = get_system_cpu_pct()
+    if cpu_pct > MAX_CPU_PCT:
+        time.sleep(0.15 if is_admin_req else 0.45)
+
+
+def wait_for_server_headroom(is_admin_req: bool = False):
+    """Server qotib qolmasligi uchun CPU va RAM yuklamasini nazorat qiladi."""
+    max_wait = 4.0 if is_admin_req else 22.0
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        ram_mb = get_process_ram_mb()
+        cpu_pct = get_system_cpu_pct()
+        if ram_mb > MAX_RAM_MB * 0.88:
+            enforce_memory_budget(force_trim=True)
+            ram_mb = get_process_ram_mb()
+        if ram_mb <= MAX_RAM_MB and cpu_pct <= MAX_CPU_PCT:
+            return
+        time.sleep(0.25 if is_admin_req else 0.65)
+
+
+class PriorityTaskSlot:
+    """
+    Admin so'rovlarini (priority=0) darhol va navbatsiz o'tkazadi.
+    Oddiy foydalanuvchilarni (priority=1) esa navbatma-navbat, server resursi bo'shashiga qarab kiritadi.
+    """
+    def __init__(self, is_admin_req: bool = False, tag: str = "task"):
+        self.is_admin = bool(is_admin_req)
+        self.priority = 0 if self.is_admin else 1
+        self.tag = tag
+        self._acquired = False
+        self._ticket = None
+
+    def __enter__(self):
+        global _job_seq, _active_workers
+        if self.is_admin:
+            # Admin so'rovi hech qachon navbat kutmaydi — birinchi va darhol bajariladi
+            enforce_memory_budget(force_trim=False)
+            with _queue_cond:
+                _active_workers += 1
+                self._acquired = True
+            return self
+
+        with _queue_cond:
+            _job_seq += 1
+            ticket = (self.priority, _job_seq)
+            self._ticket = ticket
+            heapq.heappush(_job_heap, ticket)
+            while True:
+                is_first = (_job_heap[0] == ticket)
+                ram_ok = (get_process_ram_mb() < MAX_RAM_MB * 0.90)
+                cpu_ok = (get_system_cpu_pct() < MAX_CPU_PCT)
+                if is_first and _active_workers < MAX_CONCURRENT_JOBS and ram_ok and cpu_ok:
+                    heapq.heappop(_job_heap)
+                    _active_workers += 1
+                    self._acquired = True
+                    break
+                if not ram_ok:
+                    enforce_memory_budget(force_trim=True)
+                _queue_cond.wait(timeout=0.5)
+        wait_for_server_headroom(is_admin_req=False)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        global _active_workers
+        with _queue_cond:
+            if self._acquired:
+                _active_workers = max(0, _active_workers - 1)
+                self._acquired = False
+            elif self._ticket in _job_heap:
+                _job_heap.remove(self._ticket)
+                heapq.heapify(_job_heap)
+            _queue_cond.notify_all()
+
+
+def get_queue_stats() -> dict:
+    with _queue_cond:
+        waiting = len(_job_heap)
+        active = _active_workers
+    with _channel_queue_cond:
+        ch_waiting = len(_channel_queue)
+    return {
+        "waiting": waiting,
+        "channel_waiting": ch_waiting,
+        "active": active,
+        "ram_mb": round(get_process_ram_mb(), 1),
+        "ram_limit_mb": MAX_RAM_MB,
+        "cpu_pct": round(get_system_cpu_pct(), 1),
+        "cpu_limit_pct": MAX_CPU_PCT,
+    }
 
 last_phone_prompt = {}
 phone_prompt_lock = threading.Lock()
@@ -256,22 +423,27 @@ def get_deck_by_msg_id(msg_id: int):
 
 
 def put_mem_image(img: Image.Image, key_base: str) -> str:
+    global _ram_bytes_total
     if img.mode not in ("RGB", "RGBA"):
         img = img.convert("RGB")
-    max_w = 1360
+    max_w = 1280
     if img.width > max_w:
         ratio = max_w / float(img.width)
         new_h = max(1, int(img.height * ratio))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, "WEBP", quality=82, method=4)
+    img.save(buf, "WEBP", quality=80, method=4)
+    raw = buf.getvalue()
     key = f"{key_base}.webp"
     with mem_lock:
         if key in MEM_IMAGES:
-            MEM_IMAGES.pop(key, None)
-        MEM_IMAGES[key] = buf.getvalue()
-        while len(MEM_IMAGES) > MAX_RAM_IMAGES:
-            MEM_IMAGES.popitem(last=False)
+            old_b = MEM_IMAGES.pop(key)
+            _ram_bytes_total = max(0, _ram_bytes_total - len(old_b))
+        MEM_IMAGES[key] = raw
+        _ram_bytes_total += len(raw)
+        while len(MEM_IMAGES) > MAX_RAM_IMAGES or (get_process_ram_mb() > MAX_RAM_MB * 0.90 and len(MEM_IMAGES) > 4):
+            _, evicted = MEM_IMAGES.popitem(last=False)
+            _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
     return key
 
 
@@ -284,10 +456,12 @@ def get_mem_image_lru(filename: str):
 
 
 def _drop_deck_images_unlocked(deck: dict):
+    global _ram_bytes_total
     for s in deck.get("slides", []):
         img_key = s.get("image")
-        if img_key:
-            MEM_IMAGES.pop(img_key, None)
+        if img_key and img_key in MEM_IMAGES:
+            evicted = MEM_IMAGES.pop(img_key)
+            _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
 
 
 def _cleanup_user_unlocked_msg_id(msg_id: int):
@@ -370,7 +544,7 @@ def verify_channel_posts_alive() -> int:
     return removed_cnt
 
 
-def hydrate_deck_images_if_needed(msg_id: int) -> bool:
+def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bool:
     """
     Server restart yoki LRU kesh tozalanishidan keyin kerakli dars rasmlarini
     kanaldan msg_id orqali qayta yuklaydi. Post kanaldan o'chirilgan bo'lsa False qaytaradi.
@@ -386,7 +560,7 @@ def hydrate_deck_images_if_needed(msg_id: int) -> bool:
         if all_present:
             return True
 
-    with hydration_lock:
+    with PriorityTaskSlot(is_admin_req=is_admin_req, tag=f"hydrate_{msg_id}"), hydration_lock:
         deck = get_deck_by_msg_id(msg_id)
         if deck is None:
             return False
@@ -788,6 +962,7 @@ def process_pdf(file_path: str, prefix: str, topic_title: str) -> list:
     doc = fitz.open(file_path)
     total = len(doc)
     for i, page in enumerate(doc):
+        guard_page_conversion(is_admin_req=True)
         pix = page.get_pixmap(dpi=135)
         pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         out = put_mem_image(pil_img, f"{prefix}_p{i+1}")
@@ -1010,13 +1185,39 @@ WEB_TEMPLATE = """<!doctype html>
     }
     .loader-pill {
       position: absolute;
-      top: 10px; right: 10px; z-index: 12;
-      background: rgba(15, 23, 42, 0.85);
-      border: 1px solid #334155;
-      color: #93c5fd;
-      font-size: 12px; font-weight: 600;
-      padding: 4px 10px; border-radius: 999px;
+      inset: 0;
+      z-index: 12;
+      background: rgba(2, 6, 23, 0.86);
+      backdrop-filter: blur(4px);
       display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 20px;
+      gap: 10px;
+    }
+    .loader-spinner {
+      width: 38px; height: 38px;
+      border: 3px solid rgba(147, 197, 253, 0.25);
+      border-top-color: #38bdf8;
+      border-radius: 50%;
+      animation: spinLoader 0.85s linear infinite;
+    }
+    @keyframes spinLoader {
+      to { transform: rotate(360deg); }
+    }
+    .loader-title {
+      color: #f8fafc;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .loader-quote {
+      color: #93c5fd;
+      font-size: 13px;
+      font-style: italic;
+      max-width: 340px;
+      line-height: 1.45;
     }
     .nav-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
     .nav-btn {
@@ -1115,7 +1316,11 @@ WEB_TEMPLATE = """<!doctype html>
         {% endfor %}
       </div>
       <div class="slide-stage" id="slideStage">
-        <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
+        <div class="loader-pill" id="loaderPill">
+          <div class="loader-spinner"></div>
+          <div class="loader-title" id="loaderTitle">⏳ Yuklanmoqda...</div>
+          <div class="loader-quote" id="loaderQuote">«Sabr — insondagi eng go'zal fazilat.» Navbat bilan tayyorlanmoqda, biroz kuting...</div>
+        </div>
         <canvas id="slideCanvas" class="viewer-canvas"></canvas>
         <div class="wm-layer" aria-hidden="true">
           {% for _ in range(12) %}
@@ -1299,7 +1504,19 @@ WEB_TEMPLATE = """<!doctype html>
         const q = '?page=' + curIdx + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
         history.replaceState(null, '', q);
 
-        loader.style.display = 'block';
+        const isAdminViewer = {{ (user_tg_id == admin_id) | tojson }};
+        const titleEl = document.getElementById('loaderTitle');
+        const quoteEl = document.getElementById('loaderQuote');
+        if (titleEl && quoteEl) {
+          if (isAdminViewer) {
+            titleEl.textContent = '⚡ Admin ustuvor yuklash...';
+            quoteEl.textContent = 'So\'rovingiz navbatsiz birinchi bo\'lib bajarilmoqda.';
+          } else {
+            titleEl.textContent = '⏳ Yuklanmoqda...';
+            quoteEl.textContent = '«Sabr — insondagi eng go\'zal fazilat.» Navbat bilan yuklanmoqda, biroz kuting...';
+          }
+        }
+        loader.style.display = 'flex';
         const blob = await fetchSlideBlob(curIdx, true);
         if (blob && curIdx === idx) {
           await drawBlobToCanvas(blob);
@@ -1458,7 +1675,13 @@ def web_home():
 def web_health():
     with mem_lock:
         ram_imgs = len(MEM_IMAGES)
-    return jsonify({"status": "ok", "decks": len(load_decks()), "ram_cached_slides": ram_imgs})
+    q = get_queue_stats()
+    return jsonify({
+        "status": "ok",
+        "decks": len(load_decks()),
+        "ram_cached_slides": ram_imgs,
+        "queue": q
+    })
 
 
 @app.route("/deck/<int:msg_id>")
@@ -1497,8 +1720,9 @@ def web_deck(msg_id: int):
                 reason="Bu dars hali ochilmagan. Telegram bot menyusidan darsni oching yoki promo-kod kiriting."
             ), 403
 
-    # Kanalda post hali borligini va rasmlar RAM'da tayyorligini tekshiramiz
-    if not hydrate_deck_images_if_needed(msg_id):
+    # Kanalda post hali borligini va rasmlar RAM'da tayyorligini tekshiramiz (Admin navbatsiz o'tadi)
+    is_admin_viewer = (tg_id == ADMIN_ID)
+    if not hydrate_deck_images_if_needed(msg_id, is_admin_req=is_admin_viewer):
         return render_template_string(
             WEB_TEMPLATE,
             mode="denied",
@@ -1527,6 +1751,8 @@ def web_deck(msg_id: int):
         page_idx=page_idx,
         total=len(slides),
         user_uid=u.get("uid", 0),
+        user_tg_id=tg_id,
+        admin_id=ADMIN_ID,
         token=token
     )
 
@@ -1545,7 +1771,7 @@ def web_img(filename: str):
             mid = int(request.args.get("mid", "0"))
         except ValueError:
             mid = 0
-        if mid > 0 and hydrate_deck_images_if_needed(mid):
+        if mid > 0 and hydrate_deck_images_if_needed(mid, is_admin_req=(int(u["tg_id"]) == ADMIN_ID)):
             raw = get_mem_image_lru(filename)
 
     if not raw:
@@ -1962,6 +2188,7 @@ def admin_stats(message):
     active_promos = sum(1 for p in st.get("promos", {}).values() if len(p.get("used_by", [])) < int(p.get("max_uses", 1)))
     with mem_lock:
         ram_imgs = len(MEM_IMAGES)
+    q = get_queue_stats()
 
     bot.send_message(
         message.chat.id,
@@ -1971,7 +2198,8 @@ def admin_stats(message):
         f"🎟 Promo olganlar: **{promo_users}**\n"
         f"⛔ Bloklanganlar: **{blocked_users}**\n"
         f"📚 Kanaldagi faol darslar: **{len(decks)}**\n"
-        f"🧠 Server RAM kesh: **{ram_imgs} / {MAX_RAM_IMAGES} bet** (qolgani telefon keshida)\n"
+        f"🧠 Server RAM: **{q['ram_mb']} / {q['ram_limit_mb']} MB** ({ram_imgs}/{MAX_RAM_IMAGES} bet kesh)\n"
+        f"⚙️ CPU yuklama: **{q['cpu_pct']}% / {q['cpu_limit_pct']}%** | Navbat: **{q['waiting']} ta** (kanal: **{q['channel_waiting']} ta**)\n"
         f"👁 Jami dars ochishlar soni: **{total_views}**\n"
         f"🎫 Ishlatilmagan promo-kodlar: **{active_promos}**",
         parse_mode="Markdown"
@@ -2353,7 +2581,15 @@ def on_callback(call):
         st["total_views"] = int(st.get("total_views", 0)) + 1
         save_state(st)
 
-        bot.answer_callback_query(call.id, "✅ Dars ochildi!")
+        q_now = get_queue_stats()
+        if tg_id != ADMIN_ID and (q_now["waiting"] > 0 or q_now["active"] > 0 or q_now["ram_mb"] > MAX_RAM_MB * 0.75):
+            bot.answer_callback_query(
+                call.id,
+                "⏳ Yuklanmoqda... «Sabr — insondagi eng go'zal fazilat.» Navbat bilan ochilmoqda!",
+                show_alert=False
+            )
+        else:
+            bot.answer_callback_query(call.id, "✅ Dars ochildi!")
         try:
             bot.edit_message_reply_markup(
                 chat_id=call.message.chat.id,
@@ -2523,6 +2759,39 @@ def notify_admin_channel_table(added_topic: str, added_pages_cnt: int):
 
 
 def handle_channel_material_bg(message):
+    # channel_lock orqali kanalga tashlangan fayllar 1 -> 2 -> 3 tartibida bittadan bajariladi
+    # PriorityTaskSlot(is_admin_req=True) esa foydalanuvchilar navbatidan ustun turishini ta'minlaydi
+    with channel_lock, PriorityTaskSlot(is_admin_req=True, tag=f"channel_{message.message_id}"):
+        _handle_channel_material_inner(message)
+        enforce_memory_budget(force_trim=True)
+        gc.collect()
+
+
+def _channel_queue_worker_loop():
+    while True:
+        with _channel_queue_cond:
+            while not _channel_queue:
+                _channel_queue_cond.wait()
+            # Eng kichik message_id (1-fayl -> 2-fayl -> 3-fayl) tartibida olamiz
+            _channel_queue.sort(key=lambda m: int(getattr(m, "message_id", 0)))
+            msg = _channel_queue.pop(0)
+        try:
+            handle_channel_material_bg(msg)
+        except Exception as e:
+            print(f"[Channel queue worker error]: {e}")
+
+
+def enqueue_channel_material(message):
+    global _channel_worker_started
+    with _channel_queue_cond:
+        if not _channel_worker_started:
+            threading.Thread(target=_channel_queue_worker_loop, daemon=True).start()
+            _channel_worker_started = True
+        _channel_queue.append(message)
+        _channel_queue_cond.notify()
+
+
+def _handle_channel_material_inner(message):
     try:
         raw_caption = (message.caption or "").strip()
 
@@ -2590,7 +2859,7 @@ def handle_channel_material_bg(message):
 def on_channel_material(message):
     if message.chat.id != CHANNEL_ID:
         return
-    threading.Thread(target=handle_channel_material_bg, args=(message,), daemon=True).start()
+    enqueue_channel_material(message)
 
 
 if __name__ == "__main__":
