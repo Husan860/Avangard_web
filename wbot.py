@@ -49,9 +49,11 @@ except ImportError:
     openpyxl = None
 
 
-BOT_TOKEN = "9263693706:AAHeXz7q354vG_vr-dGaqV34NcB424WDUmo"
-ADMIN_ID = 8924131788
-CHANNEL_ID = -1005871927527
+BOT_TOKEN = os.getenv("BT_TOKEN", "")
+ADMIN_ID = int(os.getenv("AD_ID") or "0")
+CHANNEL_ID = int(os.getenv("CH_ID") or "0")
+if not (BOT_TOKEN and ADMIN_ID and CHANNEL_ID):
+    raise SystemExit("BT_TOKEN, AD_ID va CH_ID environment o'zgaruvchilarini kiriting!")
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEB_URL") or "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or (
