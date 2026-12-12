@@ -49,11 +49,11 @@ except ImportError:
     openpyxl = None
 
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
+BOT_TOKEN = "9263693706:AAHeXz7q354vG_vr-dGaqV34NcB424WDUmo"
+ADMIN_ID = 8924131788
+CHANNEL_ID = -1005871927527
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
-RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+RENDER_URL = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEB_URL") or "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or (
     hashlib.sha256((BOT_TOKEN + ":avangard_web_secret_v1").encode("utf-8")).hexdigest()[:48]
     if BOT_TOKEN else secrets.token_hex(24)
@@ -81,7 +81,7 @@ app = Flask(__name__)
 # qolgan yuklama foydalanuvchi telefonining IndexedDB keshiga va Canvas GPU'siga o'tkaziladi.
 MEM_DECKS = []              # [{"msg_id": int, "title": str, "file_name": str, "doc_type": str, "caption": str, "slides": [{"title": str, "image": str, "caption": str}]}]
 MEM_IMAGES = OrderedDict()  # key -> bytes (WEBP), LRU tartibida
-mem_lock = threading.Lock()
+mem_lock = threading.RLock()  # qayta kirish mumkin (deadlock bo'lmasligi uchun)
 state_lock = threading.Lock()
 hydration_lock = threading.Lock()
 channel_lock = threading.Lock()  # Kanalga tashlangan fayllar o'zaro parallel bo'lib serverni bo'g'masligi uchun
@@ -490,11 +490,11 @@ def get_mem_image_lru(filename: str):
     return None
 
 
-def _drop_deck_images_unlocked(deck: dict):
+def _drop_deck_images_unlocked(deck: dict, keep=()):
     global _ram_bytes_total
     for s in deck.get("slides", []):
         img_key = s.get("image")
-        if img_key:
+        if img_key and img_key not in keep:
             if img_key in MEM_IMAGES:
                 evicted = MEM_IMAGES.pop(img_key)
                 _ram_bytes_total = max(0, _ram_bytes_total - len(evicted))
@@ -614,7 +614,9 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
             return False
 
         try:
-            copied = bot.copy_message(
+            # copy_message faqat message_id qaytaradi (fayl/rasm yo'q),
+            # forward_message esa to'liq Message obyektini qaytaradi
+            copied = bot.forward_message(
                 chat_id=ADMIN_ID,
                 from_chat_id=CHANNEL_ID,
                 message_id=int(msg_id),
@@ -627,7 +629,7 @@ def hydrate_deck_images_if_needed(msg_id: int, is_admin_req: bool = False) -> bo
         except Exception as e:
             err_txt = str(e).lower()
             if (
-                "message to copy not found" in err_txt
+                "message to forward not found" in err_txt
                 or "message_id_invalid" in err_txt
                 or "message not found" in err_txt
             ):
@@ -976,7 +978,8 @@ def add_slides_to_topic(
             MEM_DECKS.append(target)
         else:
             old_msg_id = int(target.get("msg_id", 0))
-            _drop_deck_images_unlocked(target)
+            # Yangi yaratilgan (nomi bir xil) rasmlarni o'chirib yubormaslik kerak
+            _drop_deck_images_unlocked(target, keep={p["image"] for p in slides_data})
             target["msg_id"] = int(msg_id)
             target["title"] = topic_title
             target["slides"] = slides_data
@@ -2048,6 +2051,13 @@ def user_reply_kb() -> ReplyKeyboardMarkup:
     return kb
 
 
+def web_button(text: str, url: str) -> InlineKeyboardButton:
+    """Telegram web_app tugmasi faqat HTTPS qabul qiladi; HTTP bo'lsa oddiy havola tugmasi."""
+    if url.startswith("https://"):
+        return InlineKeyboardButton(text, web_app=WebAppInfo(url=url))
+    return InlineKeyboardButton(text, url=url)
+
+
 def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
     decks = load_decks()
     kb = InlineKeyboardMarkup(row_width=1)
@@ -2064,9 +2074,9 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
 
         if is_admin or msg_id in unlocked:
             kb.add(
-                InlineKeyboardButton(
+                web_button(
                     f"✅ {icon} {idx + 1}. {d['title']}{tag} ({cnt} bet)",
-                    web_app=WebAppInfo(url=make_deck_link(tg_id, msg_id, 0))
+                    make_deck_link(tg_id, msg_id, 0)
                 )
             )
         else:
@@ -2118,12 +2128,24 @@ def send_lessons_menu(chat_id: int, u: dict):
             f"Kerakli darsni tanlang:"
         )
 
-    bot.send_message(
-        chat_id,
-        header,
-        reply_markup=lessons_inline_kb(u),
-        parse_mode="Markdown"
-    )
+    try:
+        bot.send_message(
+            chat_id,
+            header,
+            reply_markup=lessons_inline_kb(u),
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        # Tugmali xabar rad etilsa (masalan 127.0.0.1 havolasi), jim qolmaymiz
+        print(f"[Lessons menu error]: {e}")
+        tg_id = int(u["tg_id"])
+        unlocked = {int(x) for x in u.get("unlocked_decks", [])}
+        lines = [
+            f"{i}. {d['title']}\n{make_deck_link(tg_id, int(d['msg_id']), 0)}"
+            for i, d in enumerate(decks, start=1)
+            if tg_id == ADMIN_ID or int(d["msg_id"]) in unlocked
+        ]
+        bot.send_message(chat_id, "📚 Darslar:\n\n" + ("\n\n".join(lines) or "Ochilgan dars yo'q.")[:3900])
 
 
 def ensure_registered(message) -> dict | None:
@@ -2788,9 +2810,9 @@ def on_callback(call):
         link = make_deck_link(tg_id, msg_id, 0)
         open_kb = InlineKeyboardMarkup(row_width=1)
         open_kb.add(
-            InlineKeyboardButton(
+            web_button(
                 f"📖 {deck['title']} — Mini App'da ochish",
-                web_app=WebAppInfo(url=link)
+                link
             )
         )
         bot.send_message(
