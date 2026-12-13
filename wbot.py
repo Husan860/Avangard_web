@@ -1042,28 +1042,7 @@ WEB_TEMPLATE = """<!doctype html>
       width: 100%; max-height: 78vh; object-fit: contain; display: block;
       pointer-events: none;
     }
-    .wm-layer {
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      overflow: hidden;
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      grid-template-rows: repeat(4, 1fr);
-      align-items: center;
-      justify-items: center;
-      z-index: 10;
-    }
-    .wm-tag {
-      transform: rotate(-24deg);
-      font-size: clamp(13px, 2vw, 21px);
-      font-weight: 800;
-      letter-spacing: 1.5px;
-      color: rgba(239, 68, 68, 0.22);
-      text-shadow: 0 0 2px rgba(255, 255, 255, 0.35);
-      white-space: nowrap;
-      font-family: monospace;
-    }
+
     .loader-pill {
       position: absolute;
       top: 10px; right: 10px; z-index: 12;
@@ -1180,11 +1159,7 @@ WEB_TEMPLATE = """<!doctype html>
       <div class="slide-stage" id="slideStage">
         <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
         <canvas id="slideCanvas" class="viewer-canvas"></canvas>
-        <div class="wm-layer" aria-hidden="true">
-          {% for _ in range(12) %}
-            <div class="wm-tag">ID:{{ user_uid }}</div>
-          {% endfor %}
-        </div>
+
       </div>
       <div class="nav-bar">
         <button type="button" id="prevBtn" class="nav-btn" onclick="goPage(curIdx - 1)">⬅️ Oldingi</button>
@@ -1370,7 +1345,7 @@ WEB_TEMPLATE = """<!doctype html>
       }
 
       setInterval(() => {
-        if (!document.hidden && document.hasFocus() && currentBmp) {
+        if (!document.hidden && currentBmp) {
           wmPhase = (wmPhase + 1) % 12;
           renderCanvasFrame();
         }
@@ -1462,10 +1437,10 @@ WEB_TEMPLATE = """<!doctype html>
   }
 
   function unlockScreenShield() {
-    // Agar AI overlay, split-screen yoki boshqa oyna hali ham ustida turgan bo'lsa ochmaydi
-    if (document.hidden || !document.hasFocus()) {
+    if (document.hidden) {
       return;
     }
+    try { window.focus(); } catch (e) {}
     document.body.classList.remove('screen-shielded');
   }
 
@@ -1537,14 +1512,23 @@ WEB_TEMPLATE = """<!doctype html>
     }
   }, { passive: true, capture: true });
 
-  // 5. Har 150ms da fokusni tekshirish (AI overlay/Copilot fokusni o'g'irlasa darhol yopadi, 0 server yuklama)
+  // 5. Faqat haqiqiy sahifa yashirilganda (document.hidden) tekshirish — Samsung Edge Panel yoniq bo'lsa ham WebView bloklanib qolmaydi
   setInterval(() => {
-    if (document.hidden || !document.hasFocus()) {
+    if (document.hidden) {
       if (!document.body.classList.contains('screen-shielded')) {
-        activateScreenShield('Tashqi oyna yoki AI panel aniqlandi');
+        activateScreenShield('Sahifa yashirildi');
       }
     }
-  }, 150);
+  }, 250);
+
+  // Sahifaga teginilganda yoki sichqoncha harakatlanganda fokusni qaytarish
+  ['pointerdown', 'touchstart'].forEach((evName) => {
+    document.addEventListener(evName, () => {
+      if (!document.hidden && !document.hasFocus()) {
+        try { window.focus(); } catch (e) {}
+      }
+    }, { passive: true, capture: true });
+  });
 
   // 6. Telegram WebApp viewport / event himoyasi
   (function bindTgShield() {
