@@ -975,11 +975,18 @@ WEB_TEMPLATE = """<!doctype html>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
     body { margin: 0; background: #0f172a; color: #f8fafc; user-select: none; -webkit-user-select: none; }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 16px; transition: filter .12s ease, opacity .12s ease; }
-    body.screen-shielded .wrap { filter: blur(26px) brightness(0.15); pointer-events: none; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 16px; }
+    body.screen-shielded .wrap {
+      filter: blur(38px) brightness(0.06) !important;
+      opacity: 0.04 !important;
+      pointer-events: none !important;
+      transition: none !important;
+    }
     .shield-overlay {
-      position: fixed; inset: 0; z-index: 9999;
-      background: rgba(2, 6, 23, 0.96);
+      position: fixed; inset: 0; z-index: 99999;
+      background: rgba(2, 6, 23, 0.985);
+      backdrop-filter: blur(28px);
+      -webkit-backdrop-filter: blur(28px);
       display: none; flex-direction: column; align-items: center; justify-content: center;
       text-align: center; padding: 24px; color: #f8fafc;
     }
@@ -1310,38 +1317,64 @@ WEB_TEMPLATE = """<!doctype html>
         return inflight[cacheKey];
       }
 
-      // ===== 2. TELEFON GPU/CANVAS ORQALI CHIZISH VA WATERMARK BOSISH =====
-      async function drawBlobToCanvas(blob) {
-        const canvas = document.getElementById('slideCanvas');
-        const ctx = canvas.getContext('2d');
-        const bmp = await createImageBitmap(blob);
+      // ===== 2. TELEFON/NOUTBUK GPU ORQALI CHIZISH VA HARAKATLANUVCHI WATERMARK (0 SERVER YUKLAMA) =====
+      let currentBmp = null;
+      let wmPhase = 0;
 
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
+      function renderCanvasFrame() {
+        if (!currentBmp) return;
+        const canvas = document.getElementById('slideCanvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+
+        if (canvas.width !== currentBmp.width || canvas.height !== currentBmp.height) {
+          canvas.width = currentBmp.width;
+          canvas.height = currentBmp.height;
+        }
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(bmp, 0, 0);
-        bmp.close();
+        ctx.drawImage(currentBmp, 0, 0);
 
         ctx.save();
-        const fontSize = Math.max(18, Math.round(canvas.width / 42));
+        const fontSize = Math.max(18, Math.round(canvas.width / 40));
         ctx.font = '800 ' + fontSize + 'px monospace';
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.17)';
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.21)';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        const stepX = Math.max(240, Math.round(canvas.width / 3));
-        const stepY = Math.max(170, Math.round(canvas.height / 4));
-        for (let y = stepY / 2; y < canvas.height; y += stepY) {
-          for (let x = stepX / 2; x < canvas.width; x += stepX) {
+        const stepX = Math.max(230, Math.round(canvas.width / 3));
+        const stepY = Math.max(160, Math.round(canvas.height / 4));
+        const shiftX = (wmPhase * 47) % stepX;
+        const shiftY = (wmPhase * 31) % stepY;
+        const nowStr = new Date().toTimeString().slice(0, 5);
+        const label = 'ID:' + USER_UID + ' • ' + nowStr;
+
+        for (let y = (stepY / 2) - stepY + shiftY; y < canvas.height + stepY; y += stepY) {
+          for (let x = (stepX / 2) - stepX + shiftX; x < canvas.width + stepX; x += stepX) {
             ctx.save();
             ctx.translate(x, y);
             ctx.rotate(-24 * Math.PI / 180);
-            ctx.fillText('ID:' + USER_UID, 0, 0);
+            ctx.fillText(label, 0, 0);
             ctx.restore();
           }
         }
         ctx.restore();
       }
+
+      async function drawBlobToCanvas(blob) {
+        const bmp = await createImageBitmap(blob);
+        if (currentBmp) {
+          try { currentBmp.close(); } catch (e) {}
+        }
+        currentBmp = bmp;
+        renderCanvasFrame();
+      }
+
+      setInterval(() => {
+        if (!document.hidden && document.hasFocus() && currentBmp) {
+          wmPhase = (wmPhase + 1) % 12;
+          renderCanvasFrame();
+        }
+      }, 1800);
 
       async function goPage(idx) {
         if (idx < 0 || idx >= SLIDES.length) return;
@@ -1416,42 +1449,120 @@ WEB_TEMPLATE = """<!doctype html>
   {% endif %}
 </div>
 <script>
-  // ===== EKRAN HIMOYASI (ANTI-SCREENSHOT / FOCUS SHIELD) =====
-  function activateScreenShield() {
+  // ===== KUCHAYTIRILGAN EKRAN HIMOYASI (0 SERVER YUKLAMA, 100% BRAUZERDA) =====
+  let lastViewportW = window.innerWidth;
+  let lastViewportH = window.innerHeight;
+
+  function activateScreenShield(reason) {
     document.body.classList.add('screen-shielded');
+    const titleEl = document.querySelector('#shieldOverlay h2');
+    if (titleEl && reason) {
+      titleEl.textContent = '🛡 ' + reason;
+    }
   }
 
   function unlockScreenShield() {
+    // Agar AI overlay, split-screen yoki boshqa oyna hali ham ustida turgan bo'lsa ochmaydi
+    if (document.hidden || !document.hasFocus()) {
+      return;
+    }
     document.body.classList.remove('screen-shielded');
   }
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      activateScreenShield();
-    }
-  });
-
-  window.addEventListener('blur', () => {
-    activateScreenShield();
-  });
-
-  document.addEventListener('keyup', (e) => {
-    if (e.key === 'PrintScreen') {
-      activateScreenShield();
+  // 1. Noutbuk: Win / Shift / PrtSc / Alt / Ctrl tugmalari bosilishi BILANOQ (0 ms) xiralashtirish
+  // Win+Shift+S bosilganda S bosilishidan oldin Win yoki Shift bosilishi bilan sahifa yopiladi
+  document.addEventListener('keydown', (e) => {
+    const k = e.key || '';
+    if (
+      k === 'PrintScreen' ||
+      k === 'Meta' ||
+      k === 'OS' ||
+      k === 'Shift' ||
+      k === 'ContextMenu' ||
+      e.metaKey ||
+      (e.shiftKey && (k === 'S' || k === 's' || e.metaKey)) ||
+      (e.altKey && (k === 'Tab' || k === 'PrintScreen')) ||
+      (e.ctrlKey && (k === 'p' || k === 'P' || k === 's' || k === 'S' || k === 'u' || k === 'U' || k === 'c' || k === 'C'))
+    ) {
+      if (k !== 'Shift') {
+        e.preventDefault();
+      }
+      activateScreenShield('Skrinshot yoki tizim tugmasi bloklandi');
       try { navigator.clipboard.writeText(''); } catch (err) {}
     }
-  });
+  }, true);
 
-  document.addEventListener('keydown', (e) => {
-    if (
-      e.key === 'PrintScreen' ||
-      (e.ctrlKey && (e.key === 'p' || e.key === 'P' || e.key === 's' || e.key === 'S' || e.key === 'u' || e.key === 'U')) ||
-      (e.metaKey && e.shiftKey && (e.key === '3' || e.key === '4' || e.key === '5'))
-    ) {
-      e.preventDefault();
-      activateScreenShield();
+  document.addEventListener('keyup', (e) => {
+    const k = e.key || '';
+    if (k === 'PrintScreen' || k === 'Meta' || k === 'OS') {
+      activateScreenShield('Skrinshot harakati aniqlandi');
+      try { navigator.clipboard.writeText(''); } catch (err) {}
     }
-  });
+  }, true);
+
+  // 2. Boshqa oyna, AI overlay (Copilot, Gemini, ChatGPT floating), Snipping Tool va ilovadan chiqish
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      activateScreenShield('Sahifa yashirildi');
+    }
+  }, true);
+
+  window.addEventListener('blur', () => {
+    activateScreenShield('Boshqa oyna yoki yordamchi panel faollashdi');
+  }, true);
+
+  window.addEventListener('pagehide', () => {
+    activateScreenShield('Sahifadan chiqildi');
+  }, true);
+
+  document.addEventListener('freeze', () => {
+    activateScreenShield('Ekran muzlatildi');
+  }, true);
+
+  // 3. AI yon panel / Split-Screen / Floating oyna ochilib ekran o'lchami o'zgarganda darhol blur
+  window.addEventListener('resize', () => {
+    const dw = Math.abs(window.innerWidth - lastViewportW);
+    const dh = Math.abs(window.innerHeight - lastViewportH);
+    if (dw > 60 || dh > 110) {
+      activateScreenShield('Ekran bo‘linishi yoki tashqi panel aniqlandi');
+    }
+    lastViewportW = window.innerWidth;
+    lastViewportH = window.innerHeight;
+  }, { passive: true });
+
+  // 4. Telefon: 3 barmoqli skrinshot yoki bir vaqtda ko'p barmoq bosilganda darhol blur
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches && e.touches.length >= 3) {
+      activateScreenShield('Ko‘p barmoqli skrinshot harakati bloklandi');
+    }
+  }, { passive: true, capture: true });
+
+  // 5. Har 150ms da fokusni tekshirish (AI overlay/Copilot fokusni o'g'irlasa darhol yopadi, 0 server yuklama)
+  setInterval(() => {
+    if (document.hidden || !document.hasFocus()) {
+      if (!document.body.classList.contains('screen-shielded')) {
+        activateScreenShield('Tashqi oyna yoki AI panel aniqlandi');
+      }
+    }
+  }, 150);
+
+  // 6. Telegram WebApp viewport / event himoyasi
+  (function bindTgShield() {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (!tg) return;
+    try {
+      if (typeof tg.enableClosingConfirmation === 'function') {
+        tg.enableClosingConfirmation();
+      }
+      if (typeof tg.onEvent === 'function') {
+        tg.onEvent('viewportChanged', (ev) => {
+          if (ev && ev.isStateStable === false) {
+            activateScreenShield('Ekran holati o‘zgardi');
+          }
+        });
+      }
+    } catch (e) {}
+  })();
 
   function closeMiniApp() {
     const tg = window.Telegram && window.Telegram.WebApp;
