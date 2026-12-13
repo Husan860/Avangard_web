@@ -84,6 +84,14 @@ user_daily_reqs = {}   # tg_id -> {"day": int, "count": int}
 user_minute_reqs = {}  # tg_id -> [timestamp, ...]
 
 
+def esc_md(text) -> str:
+    """Telegram legacy Markdown uchun maxsus belgilarni (_, *, `, [) xavfsiz qiladi."""
+    s = str(text or "")
+    for ch in ("\\", "_", "*", "`", "["):
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
 def get_daily_img_usage(tg_id: int) -> tuple[int, int]:
     """(ishlatilgan_sahifa_soni, qolgan_sahifa_soni) qaytaradi."""
     today = int(time.time() // 86400)
@@ -259,6 +267,8 @@ def save_decks_meta_unlocked():
     for d in MEM_DECKS:
         meta_list.append({
             "msg_id": int(d.get("msg_id", 0)),
+            "file_id": d.get("file_id", ""),
+            "media_type": d.get("media_type", ""),
             "title": d.get("title", ""),
             "file_name": d.get("file_name", ""),
             "doc_type": d.get("doc_type", ""),
@@ -374,24 +384,25 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
 
 
 def check_channel_post_exists(msg_id: int):
-    if not CHANNEL_ID or not ADMIN_ID or msg_id <= 0:
+    """
+    Kanaldagi xabar o'chirilgan-o'chirilmaganini ADMIN_ID ga hech qanday fayl/xabar
+    yubormasdan tekshiradi.
+    """
+    if not CHANNEL_ID or msg_id <= 0:
         return None
     try:
-        copied = bot.copy_message(
-            chat_id=ADMIN_ID,
-            from_chat_id=CHANNEL_ID,
+        bot.edit_message_reply_markup(
+            chat_id=CHANNEL_ID,
             message_id=int(msg_id),
-            disable_notification=True
+            reply_markup=None
         )
-        try:
-            bot.delete_message(ADMIN_ID, copied.message_id)
-        except Exception:
-            pass
         return True
     except Exception as e:
         err_txt = str(e).lower()
+        if "message is not modified" in err_txt:
+            return True
         if (
-            "message to copy not found" in err_txt
+            "message to edit not found" in err_txt
             or "message_id_invalid" in err_txt
             or "message not found" in err_txt
         ):
@@ -414,6 +425,10 @@ def verify_channel_posts_alive() -> int:
 
 
 def hydrate_deck_images_if_needed(msg_id: int) -> bool:
+    """
+    RAM keshda slaydlar bo'lmasa, ADMIN_ID ga nusxa yubormasdan saqlangan file_id
+    orqali to'g'ridan-to'g'ri yuklab sahifalarni tayyorlaydi.
+    """
     deck = get_deck_by_msg_id(msg_id)
     if deck is None:
         return False
@@ -435,90 +450,84 @@ def hydrate_deck_images_if_needed(msg_id: int) -> bool:
                 if all(s.get("image") in MEM_IMAGES for s in slides):
                     return True
 
-        if not CHANNEL_ID or not ADMIN_ID:
+        status = check_channel_post_exists(msg_id)
+        if status is False:
+            remove_deck_by_msg_id(msg_id)
+            return False
+
+        file_id = (deck.get("file_id") or "").strip()
+        media_type = (deck.get("media_type") or "").strip()
+        if not file_id:
             return False
 
         try:
-            copied = bot.copy_message(
-                chat_id=ADMIN_ID,
-                from_chat_id=CHANNEL_ID,
-                message_id=int(msg_id),
-                disable_notification=True
-            )
-            try:
-                bot.delete_message(ADMIN_ID, copied.message_id)
-            except Exception:
-                pass
+            file_info = bot.get_file(file_id)
+            raw_bytes = bot.download_file(file_info.file_path)
         except Exception as e:
-            err_txt = str(e).lower()
-            if (
-                "message to copy not found" in err_txt
-                or "message_id_invalid" in err_txt
-                or "message not found" in err_txt
-            ):
-                remove_deck_by_msg_id(msg_id)
+            print(f"[Hydration download error msg_id={msg_id}]: {e}")
             return False
 
-        raw_caption = (deck.get("caption") or copied.caption or "").strip()
+        raw_caption = (deck.get("caption") or "").strip()
 
-        if copied.photo:
-            file_info = bot.get_file(copied.photo[-1].file_id)
-            data = bot.download_file(file_info.file_path)
-            topic_title, note = parse_topic_meta(raw_caption, deck.get("title") or "Kanal rasmlari")
-            img = Image.open(io.BytesIO(data)).convert("RGB")
-            out = put_mem_image(img, f"p_{msg_id}")
-            pages = [{"title": note or topic_title, "image": out}]
-            add_slides_to_topic(
-                topic_title, pages, msg_id=msg_id,
-                file_name=deck.get("file_name") or topic_title,
-                doc_type="img", raw_caption=raw_caption
-            )
-            return True
+        if media_type == "photo" or deck.get("doc_type") == "img":
+            try:
+                topic_title, note = parse_topic_meta(raw_caption, deck.get("title") or "Kanal rasmlari")
+                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                out = put_mem_image(img, f"p_{msg_id}")
+                pages = [{"title": note or topic_title, "image": out}]
+                add_slides_to_topic(
+                    topic_title, pages, msg_id=msg_id,
+                    file_name=deck.get("file_name") or topic_title,
+                    doc_type="img", raw_caption=raw_caption,
+                    file_id=file_id, media_type="photo"
+                )
+                return True
+            except Exception as e:
+                print(f"[Hydration photo error]: {e}")
+                return False
 
-        if copied.document:
-            doc_obj = copied.document
-            fname = doc_obj.file_name or deck.get("file_name") or f"file_{msg_id}"
-            ext = os.path.splitext(fname)[1].lower()
-            doc_type = ext.lstrip(".")
-            file_title = clean_topic_name(os.path.splitext(fname)[0])
+        fname = deck.get("file_name") or f"file_{msg_id}"
+        ext = os.path.splitext(fname)[1].lower()
+        doc_type = ext.lstrip(".") or deck.get("doc_type", "")
+        file_title = clean_topic_name(os.path.splitext(fname)[0])
+        local_doc = os.path.join(TMP_DIR, f"{msg_id}_{fname}")
 
-            file_info = bot.get_file(doc_obj.file_id)
-            raw_bytes = bot.download_file(file_info.file_path)
-            local_doc = os.path.join(TMP_DIR, f"{msg_id}_{fname}")
+        try:
             with open(local_doc, "wb") as f:
                 f.write(raw_bytes)
 
+            inside_title = extract_topic_from_doc(local_doc, ext)
+            fallback_topic = deck.get("title") or file_title or inside_title or "Yangi dars"
+            topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
+
+            prefix = f"d_{msg_id}"
+            if ext == ".pdf":
+                pages = process_pdf(local_doc, prefix, topic_title)
+            elif ext == ".pptx":
+                pages = process_pptx(local_doc, prefix, topic_title)
+            elif ext == ".docx":
+                pages = process_docx(local_doc, prefix, topic_title)
+            elif ext == ".xlsx":
+                pages = process_xlsx(local_doc, prefix, topic_title)
+            else:
+                out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", f"{prefix}_info")
+                pages = [{"title": fname, "image": out}]
+
+            add_slides_to_topic(
+                topic_title, pages, msg_id=msg_id,
+                file_name=fname, doc_type=doc_type, raw_caption=raw_caption,
+                file_id=file_id, media_type="document"
+            )
+            return True
+        except Exception as e:
+            print(f"[Hydration doc error]: {e}")
+            return False
+        finally:
             try:
-                inside_title = extract_topic_from_doc(local_doc, ext)
-                fallback_topic = deck.get("title") or file_title or inside_title or "Yangi dars"
-                topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
-
-                prefix = f"d_{msg_id}"
-                if ext == ".pdf":
-                    pages = process_pdf(local_doc, prefix, topic_title)
-                elif ext == ".pptx":
-                    pages = process_pptx(local_doc, prefix, topic_title)
-                elif ext == ".docx":
-                    pages = process_docx(local_doc, prefix, topic_title)
-                elif ext == ".xlsx":
-                    pages = process_xlsx(local_doc, prefix, topic_title)
-                else:
-                    out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", f"{prefix}_info")
-                    pages = [{"title": fname, "image": out}]
-
-                add_slides_to_topic(
-                    topic_title, pages, msg_id=msg_id,
-                    file_name=fname, doc_type=doc_type, raw_caption=raw_caption
-                )
-                return True
-            finally:
-                try:
-                    if os.path.exists(local_doc):
-                        os.remove(local_doc)
-                except Exception:
-                    pass
-
-        return False
+                if os.path.exists(local_doc):
+                    os.remove(local_doc)
+            except Exception:
+                pass
 
 
 def channel_sync_loop():
@@ -770,7 +779,9 @@ def add_slides_to_topic(
     msg_id: int = 0,
     file_name: str = "",
     doc_type: str = "",
-    raw_caption: str = ""
+    raw_caption: str = "",
+    file_id: str = "",
+    media_type: str = ""
 ):
     with mem_lock:
         target = None
@@ -791,6 +802,8 @@ def add_slides_to_topic(
         if target is None:
             target = {
                 "msg_id": int(msg_id),
+                "file_id": file_id,
+                "media_type": media_type,
                 "title": topic_title,
                 "file_name": file_name or topic_title,
                 "doc_type": doc_type,
@@ -804,6 +817,10 @@ def add_slides_to_topic(
             target["msg_id"] = int(msg_id)
             target["title"] = topic_title
             target["slides"] = slides_data
+            if file_id:
+                target["file_id"] = file_id
+            if media_type:
+                target["media_type"] = media_type
             if file_name:
                 target["file_name"] = file_name
             if doc_type:
@@ -963,7 +980,7 @@ def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
     return pages
 
 
-# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS + SCREEN SHIELD) ====================
+# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS + STATIC WATERMARK GRID) ====================
 
 WEB_TEMPLATE = """<!doctype html>
 <html lang="uz">
@@ -1137,7 +1154,6 @@ WEB_TEMPLATE = """<!doctype html>
       <div class="slide-stage" id="slideStage">
         <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
         <canvas id="slideCanvas" class="viewer-canvas"></canvas>
-
       </div>
       <div class="nav-bar">
         <button type="button" id="prevBtn" class="nav-btn" onclick="goPage(curIdx - 1)">⬅️ Oldingi</button>
@@ -1270,9 +1286,8 @@ WEB_TEMPLATE = """<!doctype html>
         return inflight[cacheKey];
       }
 
-      // ===== 2. TELEFON/NOUTBUK GPU ORQALI CHIZISH VA HARAKATLANUVCHI WATERMARK (0 SERVER YUKLAMA) =====
+      // ===== 2. DOIMIY KO'RINIB TURADIGAN, KATTAROQ VA TINIQ WATERMARK TO'RI =====
       let currentBmp = null;
-      let wmPhase = 0;
 
       function renderCanvasFrame() {
         if (!currentBmp) return;
@@ -1288,27 +1303,32 @@ WEB_TEMPLATE = """<!doctype html>
         ctx.drawImage(currentBmp, 0, 0);
 
         ctx.save();
-        const fontSize = Math.max(18, Math.round(canvas.width / 40));
-        ctx.font = '800 ' + fontSize + 'px monospace';
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.21)';
+        const fontSize = Math.max(24, Math.round(canvas.width / 29));
+        ctx.font = '800 ' + fontSize + 'px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        const stepX = Math.max(230, Math.round(canvas.width / 3));
-        const stepY = Math.max(160, Math.round(canvas.height / 4));
-        const shiftX = (wmPhase * 47) % stepX;
-        const shiftY = (wmPhase * 31) % stepY;
-        const nowStr = new Date().toTimeString().slice(0, 5);
-        const label = 'ID:' + USER_UID + ' • ' + nowStr;
+        // Tiniq va o'qishga zarar bermaydigan shaffoflik (28% qizil + yengil oq kontur)
+        ctx.fillStyle = 'rgba(220, 38, 38, 0.28)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+        ctx.lineWidth = Math.max(2, Math.round(fontSize / 14));
 
-        for (let y = (stepY / 2) - stepY + shiftY; y < canvas.height + stepY; y += stepY) {
-          for (let x = (stepX / 2) - stepX + shiftX; x < canvas.width + stepX; x += stepX) {
+        const stepX = Math.max(260, Math.round(canvas.width / 3.1));
+        const stepY = Math.max(185, Math.round(canvas.height / 4.2));
+        const label = 'ID:' + USER_UID;
+
+        let rowIdx = 0;
+        for (let y = stepY * 0.45; y < canvas.height + stepY * 0.45; y += stepY) {
+          const rowShift = (rowIdx % 2 === 1) ? (stepX * 0.5) : 0;
+          for (let x = (stepX * 0.35) - stepX + rowShift; x < canvas.width + stepX; x += stepX) {
             ctx.save();
             ctx.translate(x, y);
-            ctx.rotate(-24 * Math.PI / 180);
+            ctx.rotate(-22 * Math.PI / 180);
+            ctx.strokeText(label, 0, 0);
             ctx.fillText(label, 0, 0);
             ctx.restore();
           }
+          rowIdx++;
         }
         ctx.restore();
       }
@@ -1321,13 +1341,6 @@ WEB_TEMPLATE = """<!doctype html>
         currentBmp = bmp;
         renderCanvasFrame();
       }
-
-      setInterval(() => {
-        if (!document.hidden && currentBmp) {
-          wmPhase = (wmPhase + 1) % 12;
-          renderCanvasFrame();
-        }
-      }, 1800);
 
       async function goPage(idx) {
         if (idx < 0 || idx >= SLIDES.length) return;
@@ -1457,7 +1470,7 @@ def prompt_phone_on_tg(tg_id: int, reason_text: str = ""):
 
         msg = (
             "🔐 **Veb-sahifani ochish uchun avtorizatsiya talab etiladi!**\n\n"
-            + (f"⚠️ _{reason_text}_\n\n" if reason_text else "")
+            + (f"⚠️ _{esc_md(reason_text)}_\n\n" if reason_text else "")
             + "Iltimos, pastdagi tugma orqali **telefon raqamingizni ulashing** — shundan so‘ng darslarni ochishingiz mumkin bo‘ladi:"
         )
         bot.send_message(tg_id, msg, reply_markup=phone_request_kb(), parse_mode="Markdown")
@@ -1631,7 +1644,7 @@ def detect_uid_from_image(image_bytes: bytes) -> list:
             import pytesseract
             gray = img.convert("L")
             txt = pytesseract.image_to_string(gray, config="--psm 6")
-            for m in re.findall(r"ID\s*[:\-]?\s*(\d{4,7})", txt, flags=re.IGNORECASE):
+            for m in re.findall(r"ID\s*[:\-]?\s*(\d{4,9})", txt, flags=re.IGNORECASE):
                 found.add(int(m))
         except Exception:
             pass
@@ -1702,7 +1715,7 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=1)
     tg_id = int(u["tg_id"])
     unlocked = {int(x) for x in u.get("unlocked_decks", [])}
-    is_admin = (tg_id == ADMIN_ID)
+    is_admin_u = (tg_id == ADMIN_ID)
 
     for idx, d in enumerate(decks):
         msg_id = int(d.get("msg_id", 0))
@@ -1711,7 +1724,7 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
         tag = f" [{dtype.upper()}]" if dtype else ""
         cnt = len(d.get("slides", []))
 
-        if is_admin or msg_id in unlocked:
+        if is_admin_u or msg_id in unlocked:
             kb.add(
                 InlineKeyboardButton(
                     f"✅ {icon} {idx + 1}. {d['title']}{tag} ({cnt} bet)",
@@ -1779,7 +1792,7 @@ def send_oferta_prompt(chat_id: int, u: dict):
     kb.add(InlineKeyboardButton("✅ Shartlarni o'qidim va qabul qilaman", callback_data="accept_oferta"))
     text = (
         f"📜 **FOYDALANISH SHARTLARI VA OGOHLANTIRISH (OFERTA)**\n\n"
-        f"👋 Assalomu alaykum, **{u['name']}**!\n"
+        f"👋 Assalomu alaykum, **{esc_md(u['name'])}**!\n"
         f"🆔 Sizning shaxsiy ID: `{u['uid']}`\n\n"
         f"Botdan foydalanishdan oldin quyidagi qoidalar bilan tanishib chiqing:\n\n"
         f"1️⃣ **Kunlik sahifa limiti:** Har bir foydalanuvchi 24 soat ichida ko'pi bilan **{DAILY_IMG_LIMIT} ta sahifa** yuklay oladi.\n"
@@ -1969,7 +1982,7 @@ def cmd_del_deck(message):
     if len(parts) < 2 or not parts[1].strip().isdigit():
         lines = ["🗑 O'chirish uchun raqamni yozing: `/del_deck 1`\n"]
         for i, d in enumerate(decks, start=1):
-            lines.append(f"{i}. {d.get('title')} ({len(d.get('slides', []))} bet)")
+            lines.append(f"{i}. {esc_md(d.get('title'))} ({len(d.get('slides', []))} bet)")
         bot.send_message(message.chat.id, "\n".join(lines) if decks else "Darslar yo'q.", parse_mode="Markdown")
         return
 
@@ -1980,7 +1993,7 @@ def cmd_del_deck(message):
 
     msg_id = int(decks[idx].get("msg_id", 0))
     title = remove_deck_by_msg_id(msg_id)
-    bot.send_message(message.chat.id, f"✅ **{title}** darsi server ro'yxati va xotirasidan o'chirildi.", parse_mode="Markdown")
+    bot.send_message(message.chat.id, f"✅ **{esc_md(title)}** darsi server ro'yxati va xotirasidan o'chirildi.", parse_mode="Markdown")
 
 
 def _promo_count_kb() -> InlineKeyboardMarkup:
@@ -2026,6 +2039,7 @@ def create_promo_code(custom_code: str = "", bonus: int = 10, max_uses: int = 1)
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.text == "🎫 Faol promokodlar")
 def admin_active_promos(message):
+    user_steps.pop(ADMIN_ID, None)
     st = load_state()
     promos = st.get("promos", {})
     active = []
@@ -2053,6 +2067,7 @@ def admin_active_promos(message):
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.text == "📊 Statistika")
 def admin_stats(message):
+    user_steps.pop(ADMIN_ID, None)
     st = load_state()
     decks = load_decks()
     users = st.get("users", {})
@@ -2084,6 +2099,7 @@ def admin_stats(message):
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.text == "🔥 Eng ko'p o'qilganlar")
 def admin_top_books(message):
+    user_steps.pop(ADMIN_ID, None)
     st = load_state()
     decks = load_decks()
     deck_views = st.get("deck_views", {})
@@ -2100,13 +2116,14 @@ def admin_top_books(message):
 
     lines = ["🔥 **Eng ko'p o'qilgan darslar (Top 10):**\n"]
     for pos, (v, idx, title) in enumerate(ranked[:10], start=1):
-        lines.append(f"{pos}. **{title}** — {v} marta ochilgan")
+        lines.append(f"{pos}. **{esc_md(title)}** — {v} marta ochilgan")
 
     bot.send_message(message.chat.id, "\n".join(lines), parse_mode="Markdown")
 
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.text == "👥 Faollar")
 def admin_active_users(message):
+    user_steps.pop(ADMIN_ID, None)
     st = load_state()
     users = list(st.get("users", {}).values())
     if not users:
@@ -2119,7 +2136,7 @@ def admin_active_users(message):
         status = "⛔" if u.get("blocked") else ("🔒" if u.get("promo_locked") else "✅")
         phone = u.get("phone") or "raqamsiz"
         lines.append(
-            f"{pos}. {status} `ID:{u['uid']}` | **{u['name']}** ({phone}) — "
+            f"{pos}. {status} `ID:{u['uid']}` | **{esc_md(u['name'])}** ({phone}) — "
             f"{u.get('views', 0)} marta | limit: {len(u.get('unlocked_decks', []))}/{u.get('quota', 2)}"
         )
 
@@ -2128,6 +2145,7 @@ def admin_active_users(message):
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.text == "🔄 Reset statistika")
 def admin_reset_stats_confirm(message):
+    user_steps.pop(ADMIN_ID, None)
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
         InlineKeyboardButton("✅ Ha, tozalash", callback_data="confirm_reset_stats"),
@@ -2146,6 +2164,7 @@ def admin_reset_stats_confirm(message):
 
 
 def handle_admin_red_dot(message):
+    user_steps.pop(ADMIN_ID, None)
     new_state = toggle_red_dot()
     if new_state:
         status_msg = (
@@ -2184,9 +2203,22 @@ def admin_check_id_start(message):
     bot.send_message(
         message.chat.id,
         "🔍 **ID tekshirish va bloklash**\n\n"
-        "Tarqatilgan **rasmni (skrinshotni)** shu yerga tashlang yoki rasm ustidagi **ID raqamini** yozing (masalan: `1001`):",
+        "Tarqatilgan **rasmni (skrinshotni)** shu yerga tashlang yoki bitta / bir nechta **ID raqamini** yozing (masalan: `1002` yoki `1002 1003 1005`):",
         parse_mode="Markdown"
     )
+
+
+def _user_inspection_kb(u: dict) -> InlineKeyboardMarkup:
+    uid = u["uid"]
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("⛔ Bloklansin", callback_data=f"block_uid:{uid}"),
+        InlineKeyboardButton("✅ Bloklanmasin", callback_data=f"unblock_uid:{uid}"),
+    )
+    if u.get("promo_locked") or int(u.get("promo_fails", 0)) > 0:
+        kb.add(InlineKeyboardButton("🔓 Promo-kod blokini ochish", callback_data=f"unlock_promo_uid:{uid}"))
+    kb.add(InlineKeyboardButton("🗑 Bazadan o'chirish", callback_data=f"ask_del_uid:{uid}"))
+    return kb
 
 
 def send_admin_user_inspection(chat_id: int, uid: int):
@@ -2197,12 +2229,14 @@ def send_admin_user_inspection(chat_id: int, uid: int):
 
     status = "⛔ BLOKLANGAN" if u.get("blocked") else "✅ FAOL"
     promo_st = f"🔒 Yopiq ({u.get('promo_fails', 0)}/{PROMO_MAX_ATTEMPTS} xato)" if u.get("promo_locked") else f"✅ Ochiq ({u.get('promo_fails', 0)} xato)"
-    uname = f"@{u['username']}" if u.get("username") else "yo'q"
+    raw_uname = (u.get("username") or "").strip().lstrip("@")
+    uname = f"@{esc_md(raw_uname)}" if raw_uname else "yo'q"
+    safe_name = esc_md(u.get("name") or "Foydalanuvchi")
     used_p, rem_p = get_daily_img_usage(int(u.get("tg_id", 0)))
     text = (
         f"🛡 **Foydalanuvchi ma'lumotlari**\n\n"
         f"🆔 Shaxsiy ID: `{u['uid']}`\n"
-        f"👤 Ism: **{u['name']}**\n"
+        f"👤 Ism: **{safe_name}**\n"
         f"🔗 Username: {uname}\n"
         f"📱 Telefon: `{u.get('phone') or 'Ulashilmagan'}`\n"
         f"📊 Akkaunt holati: **{status}**\n"
@@ -2210,14 +2244,7 @@ def send_admin_user_inspection(chat_id: int, uid: int):
         f"📚 Ochilgan darslar: **{len(u.get('unlocked_decks', []))} / {u.get('quota', 2)}**\n"
         f"📄 Bugungi sahifalar: **{used_p} / {DAILY_IMG_LIMIT}** (qolgan: {rem_p})"
     )
-    kb = InlineKeyboardMarkup(row_width=2)
-    kb.add(
-        InlineKeyboardButton("⛔ Bloklansin", callback_data=f"block_uid:{u['uid']}"),
-        InlineKeyboardButton("✅ Bloklanmasin", callback_data=f"unblock_uid:{u['uid']}"),
-    )
-    if u.get("promo_locked") or int(u.get("promo_fails", 0)) > 0:
-        kb.add(InlineKeyboardButton("🔓 Promo-kod blokini ochish", callback_data=f"unlock_promo_uid:{u['uid']}"))
-    bot.send_message(chat_id, text, reply_markup=kb, parse_mode="Markdown")
+    bot.send_message(chat_id, text, reply_markup=_user_inspection_kb(u), parse_mode="Markdown")
 
 
 @bot.message_handler(content_types=["photo"])
@@ -2227,7 +2254,7 @@ def on_private_photo(message):
     file_info = bot.get_file(message.photo[-1].file_id)
     img_bytes = bot.download_file(file_info.file_path)
 
-    caption_ids = [int(x) for x in re.findall(r"\d{4,7}", message.caption or "")]
+    caption_ids = [int(x) for x in re.findall(r"\d{4,9}", message.caption or "")]
     detected_ids = detect_uid_from_image(img_bytes)
     all_ids = sorted(set(caption_ids + detected_ids))
 
@@ -2247,12 +2274,23 @@ def on_private_photo(message):
         bot.send_message(
             message.chat.id,
             "🔎 Rasm qabul qilindi, lekin undagi `ID:...` yozuvi avtomatik o'qilmadi (xira yoki kesilgan bo'lishi mumkin).\n"
-            "Iltimos, rasmda ko'ringan **ID raqamini** raqam ko'rinishida yozib yuboring (masalan: `1001`):",
+            "Iltimos, rasmda ko'ringan **ID raqamini** raqam ko'rinishida yozib yuboring (masalan: `1002` yoki `1002 1003`):",
             parse_mode="Markdown"
         )
 
 
 # ==================== TEXT STATE HANDLER (PROMO & ID INPUT) ====================
+
+def _extract_unique_uids(text: str) -> list[int]:
+    seen = set()
+    uids = []
+    for m in re.findall(r"\d{4,9}", text or ""):
+        val = int(m)
+        if val not in seen:
+            seen.add(val)
+            uids.append(val)
+    return uids
+
 
 @bot.message_handler(func=lambda m: m.chat.type == "private" and isinstance(m.text, str))
 def on_private_text(message):
@@ -2302,7 +2340,7 @@ def on_private_text(message):
                         try:
                             bot.send_message(
                                 ADMIN_ID,
-                                f"🚨 **Ogohlantirish:** `ID:{u_db['uid']}` ({u_db['name']}) ketma-ket {PROMO_MAX_ATTEMPTS} marta xato promo-kod kiritdi va promo-kod bo'limi yopildi!",
+                                f"🚨 **Ogohlantirish:** `ID:{u_db['uid']}` ({esc_md(u_db['name'])}) ketma-ket {PROMO_MAX_ATTEMPTS} marta xato promo-kod kiritdi va promo-kod bo'limi yopildi!",
                                 parse_mode="Markdown"
                             )
                         except Exception:
@@ -2389,13 +2427,29 @@ def on_private_text(message):
             return
 
         if step == "admin_inspect_id":
-            m = re.search(r"\d{4,7}", txt)
-            if not m:
-                bot.send_message(message.chat.id, "⚠️ Iltimos, to'g'ri ID raqamini kiriting (masalan: `1001`).", parse_mode="Markdown")
+            uids = _extract_unique_uids(txt)
+            if not uids:
+                bot.send_message(
+                    message.chat.id,
+                    "⚠️ Iltimos, to'g'ri ID raqamini kiriting (masalan: `1002` yoki `1002 1003`).",
+                    parse_mode="Markdown"
+                )
                 return
-            user_steps.pop(ADMIN_ID, None)
-            send_admin_user_inspection(message.chat.id, int(m.group(0)))
+            # Holatni saqlab qolamiz: admin 1002 dan keyin darhol 1003, 1005 ni ham yozishi mumkin
+            user_steps[ADMIN_ID] = {"step": "admin_inspect_id"}
+            for target_uid in uids:
+                send_admin_user_inspection(message.chat.id, target_uid)
             return
+
+    # Admin tugmani qayta bosmasdan ham to'g'ridan-to'g'ri 1002 / 1003 / 1005 yozsa ham tekshirish
+    if is_admin(message) and state_info is None:
+        if re.fullmatch(r"[\s,;:#idID\-]*\d{4,9}(?:[\s,;:#idID\-]+\d{4,9})*[\s,;]*", txt):
+            uids = _extract_unique_uids(txt)
+            if uids:
+                user_steps[ADMIN_ID] = {"step": "admin_inspect_id"}
+                for target_uid in uids:
+                    send_admin_user_inspection(message.chat.id, target_uid)
+                return
 
     u = ensure_registered(message)
     if u is not None:
@@ -2588,7 +2642,7 @@ def on_callback(call):
         )
         bot.send_message(
             call.message.chat.id,
-            f"✅ **{deck['title']}** darsi ochildi!\n"
+            f"✅ **{esc_md(deck['title'])}** darsi ochildi!\n"
             f"🛡 Sahifada sizning shaxsiy ID (`{u_db['uid']}`) ko'rinadi.",
             reply_markup=open_kb,
             parse_mode="Markdown"
@@ -2641,7 +2695,6 @@ def on_callback(call):
             st["deck_views"] = {}
             st["total_views"] = 0
 
-            # 1. 1 oydan (30 kundan) beri kirmagan nofaol foydalanuvchilarni tozalash (bloklanganlar va admin saqlanadi)
             users = st.get("users", {})
             kept_users = {}
             removed_users_cnt = 0
@@ -2655,7 +2708,6 @@ def on_callback(call):
                 kept_users[k] = u
             st["users"] = kept_users
 
-            # 2. Ishlatilib bo'lingan eski promo-kodlarni tozalash
             promos = st.get("promos", {})
             kept_promos = {}
             removed_promos_cnt = 0
@@ -2696,15 +2748,20 @@ def on_callback(call):
             uid = int(data.split(":", 1)[1])
             key, u = find_user_by_uid(uid)
             if u is not None:
+                if int(u.get("tg_id", 0)) == ADMIN_ID:
+                    bot.answer_callback_query(call.id, "⚠️ Admin akkauntini bloklab bo'lmaydi!", show_alert=True)
+                    return
                 st = load_state()
                 st["users"][key]["blocked"] = True
                 save_state(st)
+                u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"⛔ ID:{uid} bloklandi!", show_alert=True)
                 bot.edit_message_text(
                     f"⛔ **Foydalanuvchi bloklandi!**\n"
-                    f"🆔 ID: `{uid}` | **{u['name']}** (`{u.get('phone') or ''}`)",
+                    f"🆔 ID: `{uid}` | **{esc_md(u_updated['name'])}** (`{u_updated.get('phone') or ''}`)",
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
+                    reply_markup=_user_inspection_kb(u_updated),
                     parse_mode="Markdown"
                 )
             else:
@@ -2720,12 +2777,14 @@ def on_callback(call):
                 st["users"][key]["promo_locked"] = False
                 st["users"][key]["promo_fails"] = 0
                 save_state(st)
+                u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"✅ ID:{uid} blokdan chiqarildi!", show_alert=True)
                 bot.edit_message_text(
                     f"✅ **Foydalanuvchi bloklanmadi / faol holatda!**\n"
-                    f"🆔 ID: `{uid}` | **{u['name']}** (`{u.get('phone') or ''}`)",
+                    f"🆔 ID: `{uid}` | **{esc_md(u_updated['name'])}** (`{u_updated.get('phone') or ''}`)",
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
+                    reply_markup=_user_inspection_kb(u_updated),
                     parse_mode="Markdown"
                 )
             else:
@@ -2740,10 +2799,74 @@ def on_callback(call):
                 st["users"][key]["promo_locked"] = False
                 st["users"][key]["promo_fails"] = 0
                 save_state(st)
+                u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"🔓 ID:{uid} promo bloki ochildi!", show_alert=True)
                 bot.edit_message_text(
                     f"🔓 **Promo-kod bo'limi qayta ochildi!**\n"
-                    f"🆔 ID: `{uid}` | **{u['name']}** (`{u.get('phone') or ''}`)",
+                    f"🆔 ID: `{uid}` | **{esc_md(u_updated['name'])}** (`{u_updated.get('phone') or ''}`)",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    reply_markup=_user_inspection_kb(u_updated),
+                    parse_mode="Markdown"
+                )
+            else:
+                bot.answer_callback_query(call.id, "Topilmadi")
+            return
+
+        if data.startswith("ask_del_uid:"):
+            uid = int(data.split(":", 1)[1])
+            key, u = find_user_by_uid(uid)
+            if u is None:
+                bot.answer_callback_query(call.id, "Topilmadi")
+                return
+            if int(u.get("tg_id", 0)) == ADMIN_ID:
+                bot.answer_callback_query(call.id, "⚠️ Admin akkauntini o'chirib bo'lmaydi!", show_alert=True)
+                return
+            bot.answer_callback_query(call.id)
+            kb = InlineKeyboardMarkup(row_width=2)
+            kb.add(
+                InlineKeyboardButton("🗑 Ha, o'chirilsin", callback_data=f"confirm_del_uid:{uid}"),
+                InlineKeyboardButton("↩️ Orqaga", callback_data=f"cancel_del_uid:{uid}"),
+            )
+            bot.edit_message_text(
+                f"⚠️ **Foydalanuvchini bazadan butunlay o'chirishni tasdiqlaysizmi?**\n\n"
+                f"🆔 ID: `{uid}` | **{esc_md(u['name'])}** (`{u.get('phone') or 'raqamsiz'}`)",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=kb,
+                parse_mode="Markdown"
+            )
+            return
+
+        if data.startswith("cancel_del_uid:"):
+            uid = int(data.split(":", 1)[1])
+            key, u = find_user_by_uid(uid)
+            bot.answer_callback_query(call.id, "Bekor qilindi")
+            if u is not None:
+                status = "⛔ BLOKLANGAN" if u.get("blocked") else "✅ FAOL"
+                bot.edit_message_text(
+                    f"🛡 **Foydalanuvchi:** `ID:{uid}` | **{esc_md(u['name'])}** — **{status}**",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    reply_markup=_user_inspection_kb(u),
+                    parse_mode="Markdown"
+                )
+            return
+
+        if data.startswith("confirm_del_uid:"):
+            uid = int(data.split(":", 1)[1])
+            key, u = find_user_by_uid(uid)
+            if u is not None:
+                if int(u.get("tg_id", 0)) == ADMIN_ID:
+                    bot.answer_callback_query(call.id, "⚠️ Admin akkauntini o'chirib bo'lmaydi!", show_alert=True)
+                    return
+                st = load_state()
+                removed = st["users"].pop(key, None)
+                save_state(st)
+                bot.answer_callback_query(call.id, f"🗑 ID:{uid} bazadan o'chirildi!", show_alert=True)
+                bot.edit_message_text(
+                    f"🗑 **Foydalanuvchi bazadan o'chirildi!**\n"
+                    f"🆔 ID: `{uid}` | **{esc_md((removed or u).get('name', ''))}**",
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
                     parse_mode="Markdown"
@@ -2768,7 +2891,7 @@ def build_channel_upload_table() -> str:
     ]
     total_slides = 0
     for i, d in enumerate(decks, start=1):
-        title = str(d.get("title", f"Dars {i}")).replace("|", "/").strip()
+        title = esc_md(str(d.get("title", f"Dars {i}")).replace("|", "/").strip())
         dtype = str(d.get("doc_type") or "-").upper().replace("|", "/")
         cnt = len(d.get("slides", []))
         total_slides += cnt
@@ -2783,7 +2906,7 @@ def notify_admin_channel_table(added_topic: str, added_pages_cnt: int):
     try:
         tbl = build_channel_upload_table()
         msg = (
-            f"✅ **Kanaldan yangi material qo'shildi:** **{added_topic}** (+{added_pages_cnt} bet)\n\n"
+            f"✅ **Kanaldan yangi material qo'shildi:** **{esc_md(added_topic)}** (+{added_pages_cnt} bet)\n\n"
             f"{tbl}"
         )
         bot.send_message(ADMIN_ID, msg, parse_mode="Markdown")
@@ -2796,7 +2919,8 @@ def handle_channel_material_bg(message):
         raw_caption = (message.caption or "").strip()
 
         if message.photo:
-            file_info = bot.get_file(message.photo[-1].file_id)
+            photo_obj = message.photo[-1]
+            file_info = bot.get_file(photo_obj.file_id)
             data = bot.download_file(file_info.file_path)
             topic_title, note = parse_topic_meta(raw_caption, "Kanal rasmlari")
             img = Image.open(io.BytesIO(data)).convert("RGB")
@@ -2804,7 +2928,8 @@ def handle_channel_material_bg(message):
             pages = [{"title": note or topic_title, "image": out}]
             add_slides_to_topic(
                 topic_title, pages, msg_id=message.message_id,
-                file_name=topic_title, doc_type="img", raw_caption=raw_caption
+                file_name=topic_title, doc_type="img", raw_caption=raw_caption,
+                file_id=photo_obj.file_id, media_type="photo"
             )
             notify_admin_channel_table(topic_title, len(pages))
             return
@@ -2842,7 +2967,8 @@ def handle_channel_material_bg(message):
 
                 add_slides_to_topic(
                     topic_title, pages, msg_id=message.message_id,
-                    file_name=fname, doc_type=doc_type, raw_caption=raw_caption
+                    file_name=fname, doc_type=doc_type, raw_caption=raw_caption,
+                    file_id=doc_obj.file_id, media_type="document"
                 )
                 notify_admin_channel_table(topic_title, len(pages))
             finally:
