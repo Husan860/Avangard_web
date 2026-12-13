@@ -49,7 +49,13 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
-MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "60"))  # Server RAM himoyasi (LRU limit)
+MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "180"))  # Server RAM himoyasi (LRU limit)
+
+# Xavfsizlik limitlari (Render Environment orqali ham o'zgartirish mumkin)
+DAILY_IMG_LIMIT = int(os.getenv("DAILY_IMG_LIMIT", "300"))
+MINUTE_IMG_LIMIT = int(os.getenv("MINUTE_IMG_LIMIT", "80"))
+PROMO_MAX_ATTEMPTS = int(os.getenv("PROMO_MAX_ATTEMPTS", "15"))
+INACTIVE_DAYS_LIMIT = int(os.getenv("INACTIVE_DAYS_LIMIT", "30"))  # 1 oy (30 kun)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
@@ -62,11 +68,8 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
 
 # ==================== PERSISTENT META + LRU RAM CACHE ====================
-# Dars nomlari va msg_id ro'yxati decks_meta.json da saqlanadi.
-# Server RAM'da faqat oxirgi MAX_RAM_IMAGES ta sahifa ushlab turiladi (LRU),
-# qolgan yuklama foydalanuvchi telefonining IndexedDB keshiga va Canvas GPU'siga o'tkaziladi.
-MEM_DECKS = []              # [{"msg_id": int, "title": str, "file_name": str, "doc_type": str, "caption": str, "slides": [{"title": str, "image": str, "caption": str}]}]
-MEM_IMAGES = OrderedDict()  # key -> bytes (WEBP), LRU tartibida
+MEM_DECKS = []
+MEM_IMAGES = OrderedDict()
 mem_lock = threading.Lock()
 state_lock = threading.Lock()
 hydration_lock = threading.Lock()
@@ -74,6 +77,51 @@ user_steps = {}
 
 last_phone_prompt = {}
 phone_prompt_lock = threading.Lock()
+
+# ==================== RATE LIMIT (300/KUN & 80/DAQIQA) ====================
+rate_lock = threading.Lock()
+user_daily_reqs = {}   # tg_id -> {"day": int, "count": int}
+user_minute_reqs = {}  # tg_id -> [timestamp, ...]
+
+
+def get_daily_img_usage(tg_id: int) -> tuple[int, int]:
+    """(ishlatilgan_sahifa_soni, qolgan_sahifa_soni) qaytaradi."""
+    today = int(time.time() // 86400)
+    with rate_lock:
+        rec = user_daily_reqs.get(tg_id)
+        if not rec or rec["day"] != today:
+            used = 0
+        else:
+            used = int(rec.get("count", 0))
+    remain = max(0, DAILY_IMG_LIMIT - used)
+    return used, remain
+
+
+def check_img_rate_limit(tg_id: int) -> tuple[bool, str]:
+    if tg_id == ADMIN_ID:
+        return True, ""
+
+    now = time.time()
+    today = int(now // 86400)
+
+    with rate_lock:
+        recent = [t for t in user_minute_reqs.get(tg_id, []) if now - t < 60]
+        if len(recent) >= MINUTE_IMG_LIMIT:
+            user_minute_reqs[tg_id] = recent
+            return False, "Juda tez so'rov yuborildi. 1 daqiqa kuting."
+        recent.append(now)
+        user_minute_reqs[tg_id] = recent
+
+        rec = user_daily_reqs.get(tg_id)
+        if not rec or rec["day"] != today:
+            user_daily_reqs[tg_id] = {"day": today, "count": 1}
+            return True, ""
+
+        if rec["count"] >= DAILY_IMG_LIMIT:
+            return False, f"Kunlik limit ({DAILY_IMG_LIMIT} ta sahifa) tugadi. Ertaga qayta urining."
+
+        rec["count"] += 1
+        return True, ""
 
 
 def get_local_ip() -> str:
@@ -99,9 +147,9 @@ def default_state() -> dict:
     return {
         "next_uid": 1001,
         "red_button_active": False,
-        "users": {},      # str(tg_id) -> {uid, tg_id, name, username, phone, unlocked_decks: [msg_id...], quota, blocked, views, last_active, joined_at}
-        "promos": {},     # CODE -> {code, bonus_lessons, max_uses, used_by, created_at}
-        "deck_views": {}, # str(msg_id) -> int
+        "users": {},
+        "promos": {},
+        "deck_views": {},
         "total_views": 0
     }
 
@@ -149,9 +197,12 @@ def get_or_create_user(tg_user) -> dict:
             "name": full_name,
             "username": username,
             "phone": "",
+            "accepted_terms": (tg_user.id == ADMIN_ID),
             "unlocked_decks": [],
             "quota": initial_quota,
             "blocked": False,
+            "promo_fails": 0,
+            "promo_locked": False,
             "views": 0,
             "last_active": now,
             "joined_at": now
@@ -162,6 +213,10 @@ def get_or_create_user(tg_user) -> dict:
         u["name"] = full_name
         u["username"] = username
         u["last_active"] = now
+        u.setdefault("promo_fails", 0)
+        u.setdefault("promo_locked", False)
+        if "accepted_terms" not in u:
+            u["accepted_terms"] = bool(u.get("phone")) or (tg_user.id == ADMIN_ID)
         save_state(st)
     return u
 
@@ -200,7 +255,6 @@ def make_deck_link(tg_id: int, msg_id: int, page: int = 0) -> str:
 # ==================== PERSISTENT META & LRU RAM IMAGE MANAGEMENT ====================
 
 def save_decks_meta_unlocked():
-    """Darslar ro'yxatini (rasm baytlarisiz, yengil JSON ko'rinishida) server diskiga saqlaydi."""
     meta_list = []
     for d in MEM_DECKS:
         meta_list.append({
@@ -226,7 +280,6 @@ def save_decks_meta_unlocked():
 
 
 def load_decks_meta():
-    """Server qayta ishga tushganda saqlangan darslar ro'yxatini yuklaydi."""
     with mem_lock:
         if not os.path.exists(DECKS_META_FILE):
             return
@@ -291,7 +344,6 @@ def _drop_deck_images_unlocked(deck: dict):
 
 
 def _cleanup_user_unlocked_msg_id(msg_id: int):
-    """O'chirilgan dars msg_id sini foydalanuvchilar ro'yxatidan ham olib tashlaydi."""
     st = load_state()
     changed = False
     for u in st.get("users", {}).values():
@@ -307,7 +359,6 @@ def _cleanup_user_unlocked_msg_id(msg_id: int):
 
 
 def remove_deck_by_msg_id(msg_id: int) -> str:
-    """Kanaldan post o'chirilganda (yoki /del_deck da) RAM va server ro'yxatidan darhol o'chiradi."""
     removed_title = ""
     with mem_lock:
         for i, d in enumerate(MEM_DECKS):
@@ -323,13 +374,6 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
 
 
 def check_channel_post_exists(msg_id: int):
-    """
-    Kanaldagi post hali mavjudligini tekshiradi.
-    Qaytaradi:
-      True  -> post kanalda bor
-      False -> post kanaldan o'chirilgan
-      None  -> tarmoq/API vaqtinchalik xatosi (o'chirmaymiz)
-    """
     if not CHANNEL_ID or not ADMIN_ID or msg_id <= 0:
         return None
     try:
@@ -356,7 +400,6 @@ def check_channel_post_exists(msg_id: int):
 
 
 def verify_channel_posts_alive() -> int:
-    """Kanaldagi barcha saqlangan darslarni tekshirib, o'chirilganlarini olib tashlaydi."""
     decks = load_decks()
     if not decks:
         return 0
@@ -371,10 +414,6 @@ def verify_channel_posts_alive() -> int:
 
 
 def hydrate_deck_images_if_needed(msg_id: int) -> bool:
-    """
-    Server restart yoki LRU kesh tozalanishidan keyin kerakli dars rasmlarini
-    kanaldan msg_id orqali qayta yuklaydi. Post kanaldan o'chirilgan bo'lsa False qaytaradi.
-    """
     deck = get_deck_by_msg_id(msg_id)
     if deck is None:
         return False
@@ -483,7 +522,6 @@ def hydrate_deck_images_if_needed(msg_id: int) -> bool:
 
 
 def channel_sync_loop():
-    """Har 5 daqiqada kanaldagi postlar o'chirilmaganini tekshirib turadi."""
     while True:
         time.sleep(300)
         try:
@@ -925,7 +963,7 @@ def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
     return pages
 
 
-# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS WATERMARK) ====================
+# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS + SCREEN SHIELD) ====================
 
 WEB_TEMPLATE = """<!doctype html>
 <html lang="uz">
@@ -937,7 +975,18 @@ WEB_TEMPLATE = """<!doctype html>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
     body { margin: 0; background: #0f172a; color: #f8fafc; user-select: none; -webkit-user-select: none; }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 16px; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 16px; transition: filter .12s ease, opacity .12s ease; }
+    body.screen-shielded .wrap { filter: blur(26px) brightness(0.15); pointer-events: none; }
+    .shield-overlay {
+      position: fixed; inset: 0; z-index: 9999;
+      background: rgba(2, 6, 23, 0.96);
+      display: none; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 24px; color: #f8fafc;
+    }
+    body.screen-shielded .shield-overlay { display: flex; }
+    @media print {
+      body { display: none !important; }
+    }
     h1 { font-size: 21px; margin: 0 0 6px; }
     .sub { color: #94a3b8; font-size: 14px; margin-bottom: 14px; }
     .action-bar {
@@ -1042,7 +1091,14 @@ WEB_TEMPLATE = """<!doctype html>
     }
   </style>
 </head>
-<body oncontextmenu="return false;">
+<body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
+<div class="shield-overlay" id="shieldOverlay">
+  <h2 style="margin:0 0 10px;">🛡 Ekran himoyasi faol</h2>
+  <p style="color:#94a3b8; max-width:420px; margin:0 0 18px;">
+    Sahifadan chiqilgani yoki skrinshot / ekran yozish harakati aniqlangani uchun kontent vaqtincha yashirildi.
+  </p>
+  <button type="button" class="web-btn primary" onclick="unlockScreenShield()">👁 Ko'rishni davom ettirish</button>
+</div>
 <div class="wrap" id="appRoot">
   {% if mode == 'denied' %}
     <div class="alert-box">
@@ -1230,6 +1286,13 @@ WEB_TEMPLATE = """<!doctype html>
         inflight[cacheKey] = (async () => {
           try {
             const resp = await fetch(imgUrl(fname), { credentials: 'same-origin' });
+            if (resp.status === 429) {
+              if (updateBadge) {
+                const errMsg = await resp.text();
+                document.getElementById('cacheStatus').textContent = '⚠️ ' + (errMsg || 'Kunlik limit tugadi');
+              }
+              return null;
+            }
             if (!resp.ok) return null;
             const blob = await resp.blob();
             await putToPhoneDB(cacheKey, blob);
@@ -1259,7 +1322,6 @@ WEB_TEMPLATE = """<!doctype html>
         ctx.drawImage(bmp, 0, 0);
         bmp.close();
 
-        // Telefon GPU'sida piksel darajasida shaxsiy ID watermark chizish
         ctx.save();
         const fontSize = Math.max(18, Math.round(canvas.width / 42));
         ctx.font = '800 ' + fontSize + 'px monospace';
@@ -1306,7 +1368,6 @@ WEB_TEMPLATE = """<!doctype html>
         }
         loader.style.display = 'none';
 
-        // Qo'shni sahifalarni orqa fonda telefon xotirasiga oldindan yuklab qo'yish
         fetchSlideBlob(curIdx + 1, false);
         fetchSlideBlob(curIdx + 2, false);
         fetchSlideBlob(curIdx - 1, false);
@@ -1317,13 +1378,17 @@ WEB_TEMPLATE = """<!doctype html>
         btn.disabled = true;
         for (let i = 0; i < SLIDES.length; i++) {
           btn.textContent = '📥 Yuklanmoqda: ' + (i + 1) + '/' + SLIDES.length;
-          await fetchSlideBlob(i, false);
+          const ok = await fetchSlideBlob(i, false);
+          if (!ok) {
+            btn.textContent = '⚠️ Limitga yetildi (' + i + '/' + SLIDES.length + ')';
+            btn.disabled = false;
+            return;
+          }
         }
         btn.textContent = '✅ Telefon keshida (' + SLIDES.length + ' bet)';
         document.getElementById('cacheStatus').textContent = '✅ Barcha sahifalar telefon xotirasida tayyor';
       }
 
-      // Telefon ekranida barmoq bilan chap/o'ngga surish (Swipe)
       let touchStartX = 0;
       const stageEl = document.getElementById('slideStage');
       stageEl.addEventListener('touchstart', (e) => {
@@ -1351,6 +1416,43 @@ WEB_TEMPLATE = """<!doctype html>
   {% endif %}
 </div>
 <script>
+  // ===== EKRAN HIMOYASI (ANTI-SCREENSHOT / FOCUS SHIELD) =====
+  function activateScreenShield() {
+    document.body.classList.add('screen-shielded');
+  }
+
+  function unlockScreenShield() {
+    document.body.classList.remove('screen-shielded');
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      activateScreenShield();
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    activateScreenShield();
+  });
+
+  document.addEventListener('keyup', (e) => {
+    if (e.key === 'PrintScreen') {
+      activateScreenShield();
+      try { navigator.clipboard.writeText(''); } catch (err) {}
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (
+      e.key === 'PrintScreen' ||
+      (e.ctrlKey && (e.key === 'p' || e.key === 'P' || e.key === 's' || e.key === 'S' || e.key === 'u' || e.key === 'U')) ||
+      (e.metaKey && e.shiftKey && (e.key === '3' || e.key === '4' || e.key === '5'))
+    ) {
+      e.preventDefault();
+      activateScreenShield();
+    }
+  });
+
   function closeMiniApp() {
     const tg = window.Telegram && window.Telegram.WebApp;
     if (tg && typeof tg.close === 'function') {
@@ -1432,6 +1534,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     if u.get("blocked") and tg_id != ADMIN_ID:
         return None, "Sizning akkauntingiz xavfsizlik qoidalarini buzganlik sababli bloklangan."
 
+    if not u.get("accepted_terms") and tg_id != ADMIN_ID:
+        return None, "Foydalanish shartlari (oferta) hali tasdiqlanmagan. Botga qaytib shartlarni qabul qiling."
+
     if not u.get("phone") and tg_id != ADMIN_ID:
         prompt_phone_on_tg(tg_id, "Telefon raqamingiz ulashilmagan.")
         return None, "Telefon raqam ulashilmagan. Telegram botda raqamingizni ulashing."
@@ -1458,7 +1563,12 @@ def web_home():
 def web_health():
     with mem_lock:
         ram_imgs = len(MEM_IMAGES)
-    return jsonify({"status": "ok", "decks": len(load_decks()), "ram_cached_slides": ram_imgs})
+    return jsonify({
+        "status": "ok",
+        "decks": len(load_decks()),
+        "ram_cached_slides": ram_imgs,
+        "daily_img_limit": DAILY_IMG_LIMIT
+    })
 
 
 @app.route("/deck/<int:msg_id>")
@@ -1497,7 +1607,6 @@ def web_deck(msg_id: int):
                 reason="Bu dars hali ochilmagan. Telegram bot menyusidan darsni oching yoki promo-kod kiriting."
             ), 403
 
-    # Kanalda post hali borligini va rasmlar RAM'da tayyorligini tekshiramiz
     if not hydrate_deck_images_if_needed(msg_id):
         return render_template_string(
             WEB_TEMPLATE,
@@ -1538,6 +1647,10 @@ def web_img(filename: str):
     if u is None:
         return "Forbidden", 403
 
+    allowed, limit_reason = check_img_rate_limit(int(u["tg_id"]))
+    if not allowed:
+        return limit_reason, 429
+
     raw = get_mem_image_lru(filename)
 
     if not raw:
@@ -1562,7 +1675,6 @@ def run_web():
 # ==================== WATERMARK ID DETECTION (OCR / PATTERN) ====================
 
 def detect_uid_from_image(image_bytes: bytes) -> list:
-    """Skrinshot yoki rasmdan ID:1001 ko'rinishidagi raqamni aniqlash."""
     found = set()
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
@@ -1670,7 +1782,6 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
 
 
 def send_lessons_menu(chat_id: int, u: dict):
-    # Avval kanaldagi o'chirilgan postlarni tekshirib, o'chganlarini ro'yxatdan chiqaramiz
     verify_channel_posts_alive()
     decks = load_decks()
     active_ids = {int(d.get("msg_id", 0)) for d in decks}
@@ -1714,6 +1825,22 @@ def send_lessons_menu(chat_id: int, u: dict):
     )
 
 
+def send_oferta_prompt(chat_id: int, u: dict):
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("✅ Shartlarni o'qidim va qabul qilaman", callback_data="accept_oferta"))
+    text = (
+        f"📜 **FOYDALANISH SHARTLARI VA OGOHLANTIRISH (OFERTA)**\n\n"
+        f"👋 Assalomu alaykum, **{u['name']}**!\n"
+        f"🆔 Sizning shaxsiy ID: `{u['uid']}`\n\n"
+        f"Botdan foydalanishdan oldin quyidagi qoidalar bilan tanishib chiqing:\n\n"
+        f"1️⃣ **Kunlik sahifa limiti:** Har bir foydalanuvchi 24 soat ichida ko'pi bilan **{DAILY_IMG_LIMIT} ta sahifa** yuklay oladi.\n"
+        f"2️⃣ **Tezkor ishlash va kesh:** O'qilgan sahifalar telefoningiz xotirasiga avtomatik saqlanadi — keyingi safar internet sarflamasdan **juda tez** ochiladi va kunlik limitdan olmaydi. Dars ichidagi *«📥 Telefon keshiga saqlash»* tugmasi ham tezlikni oshiradi.\n"
+        f"3️⃣ **Shaxsiy ID Watermark va mualliflik himoyasi:** Har bir sahifa ustiga sizning shaxsiy raqamingiz (`ID:{u['uid']}`) tushirilgan. Sahifalarni rasmga (skrinshot) olib tarqatish yoki boshqalarga yuborish aniqlansa, akkauntingiz **umrbod bloklanadi**.\n\n"
+        f"Davom etish uchun pastdagi tugmani bosing:"
+    )
+    bot.send_message(chat_id, text, reply_markup=kb, parse_mode="Markdown")
+
+
 def ensure_registered(message) -> dict | None:
     u = get_or_create_user(message.from_user)
     if u.get("blocked") and message.from_user.id != ADMIN_ID:
@@ -1724,12 +1851,18 @@ def ensure_registered(message) -> dict | None:
         )
         return None
 
+    # 1-qadam: Birinchi kirganda 1 marta Oferta / Ogohlantirish
+    if not u.get("accepted_terms") and message.from_user.id != ADMIN_ID:
+        send_oferta_prompt(message.chat.id, u)
+        return None
+
+    # 2-qadam: Telefon raqamni ulashish
     if not u.get("phone") and message.from_user.id != ADMIN_ID:
         bot.send_message(
             message.chat.id,
-            f"👋 Assalomu alaykum, **{u['name']}**!\n"
+            f"📱 **Ro'yxatdan o'tishni yakunlash**\n"
             f"🆔 Sizga berilgan shaxsiy ID: `{u['uid']}`\n\n"
-            "Botdan foydalanish va 2 ta bepul darsni ochish uchun avval pastdagi tugma orqali **telefon raqamingizni ulashing**:",
+            "Botdan foydalanish va 2 ta bepul darsni ochish uchun pastdagi tugma orqali **telefon raqamingizni ulashing**:",
             reply_markup=phone_request_kb(),
             parse_mode="Markdown"
         )
@@ -1757,6 +1890,7 @@ def on_contact_shared(message):
     if not phone.startswith("+"):
         phone = "+" + phone
     st["users"][key]["phone"] = phone
+    st["users"][key]["accepted_terms"] = True
     st["users"][key]["last_active"] = int(time.time())
     save_state(st)
 
@@ -1811,14 +1945,23 @@ def btn_my_profile(message):
     quota = int(u.get("quota", 2))
     unlocked_cnt = len([x for x in u.get("unlocked_decks", []) if int(x) in active_ids])
     remain = max(0, quota - unlocked_cnt)
+    promo_status = "⛔ Bloklangan (15 ta xato)" if u.get("promo_locked") else "✅ Ochiq"
+
+    if message.from_user.id == ADMIN_ID:
+        daily_line = "♾ Cheksiz (Admin)"
+    else:
+        used_pages, rem_pages = get_daily_img_usage(message.from_user.id)
+        daily_line = f"**{used_pages} / {DAILY_IMG_LIMIT} bet** (qolgan: **{rem_pages} bet**)"
+
     bot.send_message(
         message.chat.id,
-        f"👤 **Profil ma'lumotlari**\n\n"
+        f"👤 **Profil va limitlar ma'lumoti**\n\n"
         f"🆔 Shaxsiy ID: `{u['uid']}`\n"
         f"📱 Telefon: `{u.get('phone') or 'Kiritilmagan'}`\n"
-        f"🔓 Ochilgan darslar: **{unlocked_cnt} / {quota}**\n"
-        f"🎯 Qolgan limit: **{remain} ta dars**\n\n"
-        "⚠️ *Diqqat: Har bir sahifa ustida sizning shaxsiy ID raqamingiz tushirilgan. Sahifalarni rasmga olib tarqatish bloklanishga olib keladi.*",
+        f"📚 Ochilgan darslar: **{unlocked_cnt} / {quota}** (qolgan: **{remain} ta dars**)\n"
+        f"📄 Bugungi sahifa limiti: {daily_line}\n"
+        f"🎟 Promo-kod bo'limi: **{promo_status}**\n\n"
+        f"💡 *Eslatma: Bir marta ochilgan sahifalar telefon keshidan ochiladi va kunlik sahifa limitidan sarflamaydi. Sahifalardagi `ID:{u['uid']}` belgisini rasmga olib tarqatish bloklanishga olib keladi.*",
         parse_mode="Markdown"
     )
 
@@ -1828,11 +1971,21 @@ def btn_enter_promo_text(message):
     u = ensure_registered(message)
     if u is None:
         return
+    if u.get("promo_locked") and message.from_user.id != ADMIN_ID:
+        bot.send_message(
+            message.chat.id,
+            f"🔒 **Promo-kod kiritish bo'limingiz yopilgan!**\n\n"
+            f"Siz ketma-ket **{PROMO_MAX_ATTEMPTS} marta** noto'g'ri kod kiritganingiz uchun xavfsizlik tizimi bu funksiyani blokladi.\n"
+            f"Qayta ochish uchun adminga shaxsiy ID raqamingizni (`{u['uid']}`) yuboring.",
+            parse_mode="Markdown"
+        )
+        return
     user_steps[message.from_user.id] = {"step": "await_promo_code"}
+    rem_try = max(1, PROMO_MAX_ATTEMPTS - int(u.get("promo_fails", 0)))
     bot.send_message(
         message.chat.id,
-        "🎟 **Promo kodni yuboring:**\n"
-        "*(Admindan olgan promo-kodni yozing — u sizga belgilangan miqdorda dars ochish imkonini beradi)*",
+        f"🎟 **Promo kodni yuboring:**\n"
+        f"*(Qolgan urinishlar soni: {rem_try} ta)*",
         parse_mode="Markdown"
     )
 
@@ -1957,6 +2110,7 @@ def admin_stats(message):
     total_users = len(users)
     verified_users = sum(1 for u in users.values() if u.get("phone"))
     blocked_users = sum(1 for u in users.values() if u.get("blocked"))
+    promo_locked_users = sum(1 for u in users.values() if u.get("promo_locked"))
     promo_users = sum(1 for u in users.values() if int(u.get("quota", 2)) > 2)
     total_views = int(st.get("total_views", 0))
     active_promos = sum(1 for p in st.get("promos", {}).values() if len(p.get("used_by", [])) < int(p.get("max_uses", 1)))
@@ -1969,9 +2123,10 @@ def admin_stats(message):
         f"👥 Jami foydalanuvchilar: **{total_users}**\n"
         f"📱 Raqam ulashganlar: **{verified_users}**\n"
         f"🎟 Promo olganlar: **{promo_users}**\n"
-        f"⛔ Bloklanganlar: **{blocked_users}**\n"
+        f"⛔ Bloklanganlar: **{blocked_users}** (Promo blok: **{promo_locked_users}**)\n"
         f"📚 Kanaldagi faol darslar: **{len(decks)}**\n"
-        f"🧠 Server RAM kesh: **{ram_imgs} / {MAX_RAM_IMAGES} bet** (qolgani telefon keshida)\n"
+        f"🧠 Server RAM kesh: **{ram_imgs} / {MAX_RAM_IMAGES} bet**\n"
+        f"🛡 Kunlik sahifa limiti: **{DAILY_IMG_LIMIT} ta/kun**\n"
         f"👁 Jami dars ochishlar soni: **{total_views}**\n"
         f"🎫 Ishlatilmagan promo-kodlar: **{active_promos}**",
         parse_mode="Markdown"
@@ -2012,7 +2167,7 @@ def admin_active_users(message):
     users.sort(key=lambda u: (-int(u.get("views", 0)), -int(u.get("last_active", 0))))
     lines = ["👥 **Eng faol foydalanuvchilar (Top 15):**\n"]
     for pos, u in enumerate(users[:15], start=1):
-        status = "⛔" if u.get("blocked") else "✅"
+        status = "⛔" if u.get("blocked") else ("🔒" if u.get("promo_locked") else "✅")
         phone = u.get("phone") or "raqamsiz"
         lines.append(
             f"{pos}. {status} `ID:{u['uid']}` | **{u['name']}** ({phone}) — "
@@ -2026,13 +2181,16 @@ def admin_active_users(message):
 def admin_reset_stats_confirm(message):
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
-        InlineKeyboardButton("✅ Ha, nolga tushir", callback_data="confirm_reset_stats"),
+        InlineKeyboardButton("✅ Ha, tozalash", callback_data="confirm_reset_stats"),
         InlineKeyboardButton("❌ Bekor qilish", callback_data="cancel_reset_stats"),
     )
     bot.send_message(
         message.chat.id,
-        "⚠️ **Statistikani nolga tushirishni tasdiqlaysizmi?**\n"
-        "*(Dars ko'rishlar soni va faollik hisoblagichlari 0 bo'ladi, foydalanuvchilar va darslar o'chmaydi)*",
+        f"⚠️ **Tozalash (Reset) amallarini tasdiqlaysizmi?**\n\n"
+        f"• Dars ko'rishlar statistikasi **0** ga tushiriladi;\n"
+        f"• **1 oy ({INACTIVE_DAYS_LIMIT} kun)** dan beri kirmagan nofaol foydalanuvchilar (bloklanmagan) o'chiriladi;\n"
+        f"• Ishlatilib bo'lingan eski promo-kodlar bazadan tozalanadi.\n"
+        f"*(Faol foydalanuvchilar, bloklanganlar ro'yxati va darslar saqlanib qoladi)*",
         reply_markup=kb,
         parse_mode="Markdown"
     )
@@ -2089,21 +2247,27 @@ def send_admin_user_inspection(chat_id: int, uid: int):
         return
 
     status = "⛔ BLOKLANGAN" if u.get("blocked") else "✅ FAOL"
+    promo_st = f"🔒 Yopiq ({u.get('promo_fails', 0)}/{PROMO_MAX_ATTEMPTS} xato)" if u.get("promo_locked") else f"✅ Ochiq ({u.get('promo_fails', 0)} xato)"
     uname = f"@{u['username']}" if u.get("username") else "yo'q"
+    used_p, rem_p = get_daily_img_usage(int(u.get("tg_id", 0)))
     text = (
         f"🛡 **Foydalanuvchi ma'lumotlari**\n\n"
         f"🆔 Shaxsiy ID: `{u['uid']}`\n"
         f"👤 Ism: **{u['name']}**\n"
         f"🔗 Username: {uname}\n"
         f"📱 Telefon: `{u.get('phone') or 'Ulashilmagan'}`\n"
-        f"📊 Holati: **{status}**\n"
-        f"🔓 Ochilgan darslar: **{len(u.get('unlocked_decks', []))} / {u.get('quota', 2)}**"
+        f"📊 Akkaunt holati: **{status}**\n"
+        f"🎟 Promo-kod bo'limi: **{promo_st}**\n"
+        f"📚 Ochilgan darslar: **{len(u.get('unlocked_decks', []))} / {u.get('quota', 2)}**\n"
+        f"📄 Bugungi sahifalar: **{used_p} / {DAILY_IMG_LIMIT}** (qolgan: {rem_p})"
     )
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
         InlineKeyboardButton("⛔ Bloklansin", callback_data=f"block_uid:{u['uid']}"),
         InlineKeyboardButton("✅ Bloklanmasin", callback_data=f"unblock_uid:{u['uid']}"),
     )
+    if u.get("promo_locked") or int(u.get("promo_fails", 0)) > 0:
+        kb.add(InlineKeyboardButton("🔓 Promo-kod blokini ochish", callback_data=f"unlock_promo_uid:{u['uid']}"))
     bot.send_message(chat_id, text, reply_markup=kb, parse_mode="Markdown")
 
 
@@ -2148,40 +2312,92 @@ def on_private_text(message):
     state_info = user_steps.get(uid_tg)
 
     if state_info and state_info.get("step") == "await_promo_code":
-        user_steps.pop(uid_tg, None)
         u = ensure_registered(message)
         if u is None:
+            user_steps.pop(uid_tg, None)
             return
-        code = txt.upper().strip()
+
         st = load_state()
-        promo = st.get("promos", {}).get(code)
-        if not promo:
-            bot.send_message(message.chat.id, "❌ Bunday promo-kod topilmadi. Kodni tekshirib qayta urinib ko'ring.")
+        key = str(uid_tg)
+        u_db = st["users"][key]
+
+        if u_db.get("promo_locked") and uid_tg != ADMIN_ID:
+            user_steps.pop(uid_tg, None)
+            bot.send_message(
+                message.chat.id,
+                f"🔒 **Promo-kod kiritish bo'limingiz yopilgan!**\n"
+                f"Admin bilan bog'laning (ID: `{u_db['uid']}`).",
+                parse_mode="Markdown"
+            )
             return
+
+        code = txt.upper().strip()
+        promo = st.get("promos", {}).get(code)
+
+        if not promo:
+            if uid_tg != ADMIN_ID:
+                fails = int(u_db.get("promo_fails", 0)) + 1
+                u_db["promo_fails"] = fails
+                if fails >= PROMO_MAX_ATTEMPTS:
+                    u_db["promo_locked"] = True
+                    save_state(st)
+                    user_steps.pop(uid_tg, None)
+                    bot.send_message(
+                        message.chat.id,
+                        f"⛔ **Xavfsizlik bloki!**\n\n"
+                        f"Siz ketma-ket **{PROMO_MAX_ATTEMPTS} marta** noto'g'ri promo-kod kiritdingiz.\n"
+                        f"Promo-kod kiritish bo'limingiz butunlay yopildi. Uni qayta ochish uchun adminga ID raqamingizni (`{u_db['uid']}`) yuboring.",
+                        parse_mode="Markdown"
+                    )
+                    if ADMIN_ID:
+                        try:
+                            bot.send_message(
+                                ADMIN_ID,
+                                f"🚨 **Ogohlantirish:** `ID:{u_db['uid']}` ({u_db['name']}) ketma-ket {PROMO_MAX_ATTEMPTS} marta xato promo-kod kiritdi va promo-kod bo'limi yopildi!",
+                                parse_mode="Markdown"
+                            )
+                        except Exception:
+                            pass
+                    return
+                save_state(st)
+                remain_tries = PROMO_MAX_ATTEMPTS - fails
+                bot.send_message(
+                    message.chat.id,
+                    f"❌ Bunday promo-kod topilmadi.\n"
+                    f"⚠️ Qolgan urinishlar: **{remain_tries} ta** (shundan so'ng promo-kod bo'limi yopiladi).",
+                    parse_mode="Markdown"
+                )
+            else:
+                user_steps.pop(uid_tg, None)
+                bot.send_message(message.chat.id, "❌ Bunday promo-kod topilmadi.")
+            return
+
         used_by = promo.get("used_by", [])
         if uid_tg in used_by:
+            user_steps.pop(uid_tg, None)
             bot.send_message(message.chat.id, "⚠️ Siz bu promo-koddan avval foydalangansiz.")
             return
         if len(used_by) >= int(promo.get("max_uses", 1)):
+            user_steps.pop(uid_tg, None)
             bot.send_message(message.chat.id, "❌ Bu promo-kod allaqachon ishlatib bo'lingan.")
             return
 
+        user_steps.pop(uid_tg, None)
         bonus = int(promo.get("bonus_lessons", 10))
         used_by.append(uid_tg)
         promo["used_by"] = used_by
-        key = str(uid_tg)
-        st["users"][key]["quota"] = int(st["users"][key].get("quota", 2)) + bonus
+        u_db["quota"] = int(u_db.get("quota", 2)) + bonus
+        u_db["promo_fails"] = 0
         save_state(st)
 
-        updated_u = st["users"][key]
         bot.send_message(
             message.chat.id,
             f"🎉 **Promo-kod faollashtirildi!**\n"
             f"➕ Sizga **+{bonus} ta dars** ochish huquqi qo'shildi.\n"
-            f"🔓 Umumiy limitingiz: **{updated_u['quota']} ta dars**.",
+            f"🔓 Umumiy limitingiz: **{u_db['quota']} ta dars**.",
             parse_mode="Markdown"
         )
-        send_lessons_menu(message.chat.id, updated_u)
+        send_lessons_menu(message.chat.id, u_db)
         return
 
     if is_admin(message) and state_info:
@@ -2244,11 +2460,48 @@ def on_callback(call):
     data = call.data or ""
     tg_id = call.from_user.id
 
+    if data == "accept_oferta":
+        u = get_or_create_user(call.from_user)
+        st = load_state()
+        key = str(tg_id)
+        if key in st["users"]:
+            st["users"][key]["accepted_terms"] = True
+            st["users"][key]["last_active"] = int(time.time())
+            save_state(st)
+            u = st["users"][key]
+
+        bot.answer_callback_query(call.id, "✅ Shartlar qabul qilindi!")
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=None
+            )
+        except Exception:
+            pass
+
+        if not u.get("phone") and tg_id != ADMIN_ID:
+            bot.send_message(
+                call.message.chat.id,
+                f"✅ **Shartlar qabul qilindi!**\n"
+                f"Endi ro'yxatdan o'tishni yakunlash uchun pastdagi tugma orqali **telefon raqamingizni ulashing**:",
+                reply_markup=phone_request_kb(),
+                parse_mode="Markdown"
+            )
+        else:
+            kb = admin_reply_kb() if tg_id == ADMIN_ID else user_reply_kb()
+            bot.send_message(call.message.chat.id, "✅ Xush kelibsiz!", reply_markup=kb)
+            send_lessons_menu(call.message.chat.id, u)
+        return
+
     if data == "enter_promo":
         bot.answer_callback_query(call.id)
         u = get_or_create_user(call.from_user)
         if u.get("blocked") and tg_id != ADMIN_ID:
             bot.send_message(call.message.chat.id, "⛔ Akkauntingiz bloklangan.")
+            return
+        if not u.get("accepted_terms") and tg_id != ADMIN_ID:
+            send_oferta_prompt(call.message.chat.id, u)
             return
         if not u.get("phone") and tg_id != ADMIN_ID:
             bot.send_message(
@@ -2257,10 +2510,19 @@ def on_callback(call):
                 reply_markup=phone_request_kb()
             )
             return
+        if u.get("promo_locked") and tg_id != ADMIN_ID:
+            bot.send_message(
+                call.message.chat.id,
+                f"🔒 **Promo-kod kiritish bo'limingiz yopilgan!**\n"
+                f"Siz {PROMO_MAX_ATTEMPTS} marta xato kod kiritgansiz. Admin bilan bog'laning (ID: `{u['uid']}`).",
+                parse_mode="Markdown"
+            )
+            return
         user_steps[tg_id] = {"step": "await_promo_code"}
+        rem_try = max(1, PROMO_MAX_ATTEMPTS - int(u.get("promo_fails", 0)))
         bot.send_message(
             call.message.chat.id,
-            "🎟 **Promo kodni yozib yuboring:**",
+            f"🎟 **Promo kodni yozib yuboring:**\n*(Qolgan urinishlar: {rem_try} ta)*",
             parse_mode="Markdown"
         )
         return
@@ -2277,6 +2539,11 @@ def on_callback(call):
             bot.answer_callback_query(call.id, "⛔ Akkauntingiz bloklangan!", show_alert=True)
             return
 
+        if not u.get("accepted_terms") and tg_id != ADMIN_ID:
+            bot.answer_callback_query(call.id, "Avval foydalanish shartlarini qabul qiling!", show_alert=True)
+            send_oferta_prompt(call.message.chat.id, u)
+            return
+
         if not u.get("phone") and tg_id != ADMIN_ID:
             bot.answer_callback_query(call.id, "Avval telefon raqamingizni ulashing!", show_alert=True)
             bot.send_message(
@@ -2286,7 +2553,6 @@ def on_callback(call):
             )
             return
 
-        # Dars kanalda hali ham mavjudligini tekshiramiz
         status = check_channel_post_exists(msg_id)
         if status is False:
             remove_deck_by_msg_id(msg_id)
@@ -2336,8 +2602,8 @@ def on_callback(call):
                 kb.add(InlineKeyboardButton("🎟 Promo kod kiritish", callback_data="enter_promo"))
                 bot.send_message(
                     call.message.chat.id,
-                    f"🔒 **Sizning bepul 2 ta dars ochish limitingiz tugadi!**\n\n"
-                    f"Davom etish uchun **admindan promo-kod sotib oling** va **+10 ta dars** oching.\n"
+                    f"🔒 **Sizning dars ochish limitingiz tugadi!**\n\n"
+                    f"Davom etish uchun **admindan promo-kod sotib oling**.\n"
                     f"🆔 Sizning ID: `{u_db['uid']}`",
                     reply_markup=kb,
                     parse_mode="Markdown"
@@ -2420,14 +2686,46 @@ def on_callback(call):
 
         if data == "confirm_reset_stats":
             st = load_state()
+            now = int(time.time())
+            inactive_cutoff = now - (INACTIVE_DAYS_LIMIT * 86400)
+
             st["deck_views"] = {}
             st["total_views"] = 0
-            for u in st.get("users", {}).values():
+
+            # 1. 1 oydan (30 kundan) beri kirmagan nofaol foydalanuvchilarni tozalash (bloklanganlar va admin saqlanadi)
+            users = st.get("users", {})
+            kept_users = {}
+            removed_users_cnt = 0
+            for k, u in users.items():
+                u_tg = int(u.get("tg_id", 0))
+                last_act = int(u.get("last_active") or u.get("joined_at") or now)
+                if u_tg != ADMIN_ID and not u.get("blocked") and last_act < inactive_cutoff:
+                    removed_users_cnt += 1
+                    continue
                 u["views"] = 0
+                kept_users[k] = u
+            st["users"] = kept_users
+
+            # 2. Ishlatilib bo'lingan eski promo-kodlarni tozalash
+            promos = st.get("promos", {})
+            kept_promos = {}
+            removed_promos_cnt = 0
+            for code, p in promos.items():
+                used_cnt = len(p.get("used_by", []))
+                max_uses = int(p.get("max_uses", 1))
+                if used_cnt >= max_uses:
+                    removed_promos_cnt += 1
+                    continue
+                kept_promos[code] = p
+            st["promos"] = kept_promos
+
             save_state(st)
-            bot.answer_callback_query(call.id, "✅ Statistika tozalandi!")
+            bot.answer_callback_query(call.id, "✅ Tozalash yakunlandi!")
             bot.edit_message_text(
-                "🔄 **Statistika muvaffaqiyatli nolga tushirildi.**",
+                f"🔄 **Reset va tozalash muvaffaqiyatli yakunlandi!**\n\n"
+                f"• Ko'rishlar statistikasi: **0** ga tushirildi\n"
+                f"• O'chirilgan nofaol foydalanuvchilar ({INACTIVE_DAYS_LIMIT}+ kun): **{removed_users_cnt} ta**\n"
+                f"• O'chirilgan ishlatilgan promo-kodlar: **{removed_promos_cnt} ta**",
                 chat_id=call.message.chat.id,
                 message_id=call.message.message_id,
                 parse_mode="Markdown"
@@ -2470,10 +2768,32 @@ def on_callback(call):
             if u is not None:
                 st = load_state()
                 st["users"][key]["blocked"] = False
+                st["users"][key]["promo_locked"] = False
+                st["users"][key]["promo_fails"] = 0
                 save_state(st)
                 bot.answer_callback_query(call.id, f"✅ ID:{uid} blokdan chiqarildi!", show_alert=True)
                 bot.edit_message_text(
                     f"✅ **Foydalanuvchi bloklanmadi / faol holatda!**\n"
+                    f"🆔 ID: `{uid}` | **{u['name']}** (`{u.get('phone') or ''}`)",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    parse_mode="Markdown"
+                )
+            else:
+                bot.answer_callback_query(call.id, "Topilmadi")
+            return
+
+        if data.startswith("unlock_promo_uid:"):
+            uid = int(data.split(":", 1)[1])
+            key, u = find_user_by_uid(uid)
+            if u is not None:
+                st = load_state()
+                st["users"][key]["promo_locked"] = False
+                st["users"][key]["promo_fails"] = 0
+                save_state(st)
+                bot.answer_callback_query(call.id, f"🔓 ID:{uid} promo bloki ochildi!", show_alert=True)
+                bot.edit_message_text(
+                    f"🔓 **Promo-kod bo'limi qayta ochildi!**\n"
                     f"🆔 ID: `{uid}` | **{u['name']}** (`{u.get('phone') or ''}`)",
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
