@@ -976,21 +976,6 @@ WEB_TEMPLATE = """<!doctype html>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
     body { margin: 0; background: #0f172a; color: #f8fafc; user-select: none; -webkit-user-select: none; }
     .wrap { max-width: 1120px; margin: 0 auto; padding: 16px; }
-    body.screen-shielded .wrap {
-      filter: blur(38px) brightness(0.06) !important;
-      opacity: 0.04 !important;
-      pointer-events: none !important;
-      transition: none !important;
-    }
-    .shield-overlay {
-      position: fixed; inset: 0; z-index: 99999;
-      background: rgba(2, 6, 23, 0.985);
-      backdrop-filter: blur(28px);
-      -webkit-backdrop-filter: blur(28px);
-      display: none; flex-direction: column; align-items: center; justify-content: center;
-      text-align: center; padding: 24px; color: #f8fafc;
-    }
-    body.screen-shielded .shield-overlay { display: flex; }
     @media print {
       body { display: none !important; }
     }
@@ -1078,13 +1063,6 @@ WEB_TEMPLATE = """<!doctype html>
   </style>
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
-<div class="shield-overlay" id="shieldOverlay">
-  <h2 style="margin:0 0 10px;">🛡 Ekran himoyasi faol</h2>
-  <p style="color:#94a3b8; max-width:420px; margin:0 0 18px;">
-    Sahifadan chiqilgani yoki skrinshot / ekran yozish harakati aniqlangani uchun kontent vaqtincha yashirildi.
-  </p>
-  <button type="button" class="web-btn primary" onclick="unlockScreenShield()">👁 Ko'rishni davom ettirish</button>
-</div>
 <div class="wrap" id="appRoot">
   {% if mode == 'denied' %}
     <div class="alert-box">
@@ -1424,130 +1402,6 @@ WEB_TEMPLATE = """<!doctype html>
   {% endif %}
 </div>
 <script>
-  // ===== KUCHAYTIRILGAN EKRAN HIMOYASI (0 SERVER YUKLAMA, 100% BRAUZERDA) =====
-  let lastViewportW = window.innerWidth;
-  let lastViewportH = window.innerHeight;
-
-  function activateScreenShield(reason) {
-    document.body.classList.add('screen-shielded');
-    const titleEl = document.querySelector('#shieldOverlay h2');
-    if (titleEl && reason) {
-      titleEl.textContent = '🛡 ' + reason;
-    }
-  }
-
-  function unlockScreenShield() {
-    if (document.hidden) {
-      return;
-    }
-    try { window.focus(); } catch (e) {}
-    document.body.classList.remove('screen-shielded');
-  }
-
-  // 1. Noutbuk: Win / Shift / PrtSc / Alt / Ctrl tugmalari bosilishi BILANOQ (0 ms) xiralashtirish
-  // Win+Shift+S bosilganda S bosilishidan oldin Win yoki Shift bosilishi bilan sahifa yopiladi
-  document.addEventListener('keydown', (e) => {
-    const k = e.key || '';
-    if (
-      k === 'PrintScreen' ||
-      k === 'Meta' ||
-      k === 'OS' ||
-      k === 'Shift' ||
-      k === 'ContextMenu' ||
-      e.metaKey ||
-      (e.shiftKey && (k === 'S' || k === 's' || e.metaKey)) ||
-      (e.altKey && (k === 'Tab' || k === 'PrintScreen')) ||
-      (e.ctrlKey && (k === 'p' || k === 'P' || k === 's' || k === 'S' || k === 'u' || k === 'U' || k === 'c' || k === 'C'))
-    ) {
-      if (k !== 'Shift') {
-        e.preventDefault();
-      }
-      activateScreenShield('Skrinshot yoki tizim tugmasi bloklandi');
-      try { navigator.clipboard.writeText(''); } catch (err) {}
-    }
-  }, true);
-
-  document.addEventListener('keyup', (e) => {
-    const k = e.key || '';
-    if (k === 'PrintScreen' || k === 'Meta' || k === 'OS') {
-      activateScreenShield('Skrinshot harakati aniqlandi');
-      try { navigator.clipboard.writeText(''); } catch (err) {}
-    }
-  }, true);
-
-  // 2. Boshqa oyna, AI overlay (Copilot, Gemini, ChatGPT floating), Snipping Tool va ilovadan chiqish
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      activateScreenShield('Sahifa yashirildi');
-    }
-  }, true);
-
-  window.addEventListener('blur', () => {
-    activateScreenShield('Boshqa oyna yoki yordamchi panel faollashdi');
-  }, true);
-
-  window.addEventListener('pagehide', () => {
-    activateScreenShield('Sahifadan chiqildi');
-  }, true);
-
-  document.addEventListener('freeze', () => {
-    activateScreenShield('Ekran muzlatildi');
-  }, true);
-
-  // 3. AI yon panel / Split-Screen / Floating oyna ochilib ekran o'lchami o'zgarganda darhol blur
-  window.addEventListener('resize', () => {
-    const dw = Math.abs(window.innerWidth - lastViewportW);
-    const dh = Math.abs(window.innerHeight - lastViewportH);
-    if (dw > 60 || dh > 110) {
-      activateScreenShield('Ekran bo‘linishi yoki tashqi panel aniqlandi');
-    }
-    lastViewportW = window.innerWidth;
-    lastViewportH = window.innerHeight;
-  }, { passive: true });
-
-  // 4. Telefon: 3 barmoqli skrinshot yoki bir vaqtda ko'p barmoq bosilganda darhol blur
-  document.addEventListener('touchstart', (e) => {
-    if (e.touches && e.touches.length >= 3) {
-      activateScreenShield('Ko‘p barmoqli skrinshot harakati bloklandi');
-    }
-  }, { passive: true, capture: true });
-
-  // 5. Faqat haqiqiy sahifa yashirilganda (document.hidden) tekshirish — Samsung Edge Panel yoniq bo'lsa ham WebView bloklanib qolmaydi
-  setInterval(() => {
-    if (document.hidden) {
-      if (!document.body.classList.contains('screen-shielded')) {
-        activateScreenShield('Sahifa yashirildi');
-      }
-    }
-  }, 250);
-
-  // Sahifaga teginilganda yoki sichqoncha harakatlanganda fokusni qaytarish
-  ['pointerdown', 'touchstart'].forEach((evName) => {
-    document.addEventListener(evName, () => {
-      if (!document.hidden && !document.hasFocus()) {
-        try { window.focus(); } catch (e) {}
-      }
-    }, { passive: true, capture: true });
-  });
-
-  // 6. Telegram WebApp viewport / event himoyasi
-  (function bindTgShield() {
-    const tg = window.Telegram && window.Telegram.WebApp;
-    if (!tg) return;
-    try {
-      if (typeof tg.enableClosingConfirmation === 'function') {
-        tg.enableClosingConfirmation();
-      }
-      if (typeof tg.onEvent === 'function') {
-        tg.onEvent('viewportChanged', (ev) => {
-          if (ev && ev.isStateStable === false) {
-            activateScreenShield('Ekran holati o‘zgardi');
-          }
-        });
-      }
-    } catch (e) {}
-  })();
-
   function closeMiniApp() {
     const tg = window.Telegram && window.Telegram.WebApp;
     if (tg && typeof tg.close === 'function') {
