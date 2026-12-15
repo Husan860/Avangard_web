@@ -18,7 +18,6 @@ from telebot.types import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     WebAppInfo,
-    InputMediaDocument,
 )
 from flask import Flask, Response, render_template_string, redirect, url_for, request, jsonify
 from PIL import Image, ImageDraw, ImageFont
@@ -46,73 +45,47 @@ except ImportError:
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL_ID1 = int(os.getenv("CHANNEL_ID1", os.getenv("CHANNEL_ID", "0")))
-CHANNEL_ID2 = int(os.getenv("CHANNEL_ID2", "0"))
+CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
+MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "180"))  # Server RAM himoyasi (LRU limit)
 
-# Server RAM himoyasi: +180 -1 (LRU limit — 181-sahifa kirganda eng eski 1 tasi o'chadi)
-MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "180"))
-MAX_DISK_CACHED_DOCS = int(os.getenv("MAX_DISK_CACHED_DOCS", "4"))
-
-# Xavfsizlik limitlari
+# Xavfsizlik limitlari (Render Environment orqali ham o'zgartirish mumkin)
 DAILY_IMG_LIMIT = int(os.getenv("DAILY_IMG_LIMIT", "300"))
-MINUTE_IMG_LIMIT = int(os.getenv("MINUTE_IMG_LIMIT", "90"))
+MINUTE_IMG_LIMIT = int(os.getenv("MINUTE_IMG_LIMIT", "80"))
 PROMO_MAX_ATTEMPTS = int(os.getenv("PROMO_MAX_ATTEMPTS", "15"))
-INACTIVE_DAYS_LIMIT = int(os.getenv("INACTIVE_DAYS_LIMIT", "30"))
+INACTIVE_DAYS_LIMIT = int(os.getenv("INACTIVE_DAYS_LIMIT", "30"))  # 1 oy (30 kun)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 DECKS_META_FILE = os.path.join(BASE_DIR, "decks_meta.json")
-BACKUP_FILENAME = "avangard_backup.json"
 
 os.makedirs(TMP_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
 
-# ==================== PERSISTENT META + LRU RAM CACHE (+180 -1) ====================
+# ==================== PERSISTENT META + LRU RAM CACHE ====================
 MEM_DECKS = []
 MEM_IMAGES = OrderedDict()
 mem_lock = threading.Lock()
 state_lock = threading.Lock()
-doc_prep_locks = {}
-doc_prep_master_lock = threading.Lock()
-page_render_locks = {}
-page_render_master_lock = threading.Lock()
-sync2_lock = threading.Lock()
+hydration_lock = threading.Lock()
 user_steps = {}
 
 last_phone_prompt = {}
 phone_prompt_lock = threading.Lock()
 
-# ==================== RATE LIMIT ====================
+# ==================== RATE LIMIT (300/KUN & 80/DAQIQA) ====================
 rate_lock = threading.Lock()
-user_daily_reqs = {}
-user_minute_reqs = {}
-
-
-def _get_doc_lock(msg_id: int) -> threading.Lock:
-    with doc_prep_master_lock:
-        lk = doc_prep_locks.get(msg_id)
-        if lk is None:
-            lk = threading.Lock()
-            doc_prep_locks[msg_id] = lk
-        return lk
-
-
-def _get_page_lock(key: str) -> threading.Lock:
-    with page_render_master_lock:
-        lk = page_render_locks.get(key)
-        if lk is None:
-            lk = threading.Lock()
-            page_render_locks[key] = lk
-        return lk
+user_daily_reqs = {}   # tg_id -> {"day": int, "count": int}
+user_minute_reqs = {}  # tg_id -> [timestamp, ...]
 
 
 def esc_md(text) -> str:
+    """Telegram legacy Markdown uchun maxsus belgilarni (_, *, `, [) xavfsiz qiladi."""
     s = str(text or "")
     for ch in ("\\", "_", "*", "`", "["):
         s = s.replace(ch, "\\" + ch)
@@ -120,6 +93,7 @@ def esc_md(text) -> str:
 
 
 def get_daily_img_usage(tg_id: int) -> tuple[int, int]:
+    """(ishlatilgan_sahifa_soni, qolgan_sahifa_soni) qaytaradi."""
     today = int(time.time() // 86400)
     with rate_lock:
         rec = user_daily_reqs.get(tg_id)
@@ -175,14 +149,12 @@ def base_web_url() -> str:
     return f"http://{get_local_ip()}:{WEB_PORT}"
 
 
-# ==================== USER, PROMO & STATS DATABASE + CHANNEL_ID2 BACKUP ====================
+# ==================== USER, PROMO & STATS DATABASE ====================
 
 def default_state() -> dict:
     return {
         "next_uid": 1001,
         "red_button_active": False,
-        "backup_msg_id": 0,
-        "deleted_msg_ids": [],
         "users": {},
         "promos": {},
         "deck_views": {},
@@ -190,262 +162,29 @@ def default_state() -> dict:
     }
 
 
-def _build_backup_payload(st: dict) -> bytes:
-    with mem_lock:
-        decks_snapshot = [
-            {
-                "msg_id": int(d.get("msg_id", 0)),
-                "file_id": d.get("file_id", ""),
-                "media_type": d.get("media_type", ""),
-                "title": d.get("title", ""),
-                "file_name": d.get("file_name", ""),
-                "doc_type": d.get("doc_type", ""),
-                "caption": d.get("caption", ""),
-                "slides": [
-                    {
-                        "title": s.get("title", "Sahifa"),
-                        "image": s.get("image", ""),
-                        "caption": s.get("caption", "")
-                    }
-                    for s in d.get("slides", [])
-                ]
-            }
-            for d in MEM_DECKS
-        ]
-    payload = {
-        "backup_version": 2,
-        "updated_at": int(time.time()),
-        "state": st,
-        "decks_meta": decks_snapshot
-    }
-    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-
-
-def sync_backup_to_channel2(force_new: bool = False):
-    if not CHANNEL_ID2 or not BOT_TOKEN:
-        return
-    with sync2_lock:
-        st = load_state()
-        raw_bytes = _build_backup_payload(st)
-        users = st.get("users", {})
-        verified_cnt = sum(1 for u in users.values() if u.get("phone"))
-        caption = (
-            f"📊 <b>Avangard Baza va Statistika (Avto-yangilanuvchi)</b>\n"
-            f"👥 Jami obunachilar: <b>{len(users)}</b> (📱 Kontaktli: <b>{verified_cnt}</b>)\n"
-            f"📚 Faol darslar: <b>{len(load_decks())}</b>\n"
-            f"👁 Umumiy ko'rishlar: <b>{st.get('total_views', 0)}</b>\n"
-            f"🕒 Yangilangan: <code>{time.strftime('%Y-%m-%d %H:%M:%S')}</code>"
-        )
-
-        msg_id = int(st.get("backup_msg_id") or 0)
-        bio = io.BytesIO(raw_bytes)
-        bio.name = BACKUP_FILENAME
-
-        if msg_id > 0 and not force_new:
-            try:
-                media = InputMediaDocument(media=bio, caption=caption, parse_mode="HTML")
-                bot.edit_message_media(
-                    chat_id=CHANNEL_ID2,
-                    message_id=msg_id,
-                    media=media
-                )
-                return
-            except Exception as e:
-                err_txt = str(e).lower()
-                if "message is not modified" in err_txt or "retry after" in err_txt:
-                    return
-
-        try:
-            bio2 = io.BytesIO(raw_bytes)
-            bio2.name = BACKUP_FILENAME
-            sent = bot.send_document(
-                chat_id=CHANNEL_ID2,
-                document=bio2,
-                caption=caption,
-                parse_mode="HTML"
-            )
-            with state_lock:
-                cur_st = _read_state_unlocked()
-                cur_st["backup_msg_id"] = int(sent.message_id)
-                _write_state_unlocked(cur_st)
-            try:
-                bot.pin_chat_message(chat_id=CHANNEL_ID2, message_id=sent.message_id, disable_notification=True)
-            except Exception:
-                pass
-        except Exception as e:
-            print(f"[CHANNEL_ID2 backup send error]: {e}")
-
-
-_backup_timer_lock = threading.Lock()
-_backup_pending = False
-
-
-def schedule_channel2_sync(delay: float = 2.5):
-    global _backup_pending
-    if not CHANNEL_ID2:
-        return
-    with _backup_timer_lock:
-        if _backup_pending:
-            return
-        _backup_pending = True
-
-    def _worker():
-        global _backup_pending
-        time.sleep(delay)
-        with _backup_timer_lock:
-            _backup_pending = False
-        sync_backup_to_channel2()
-
-    threading.Thread(target=_worker, daemon=True).start()
-
-
-def apply_backup_payload(raw_bytes: bytes, source_msg_id: int = 0) -> tuple[bool, str]:
-    try:
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-    except Exception as e:
-        return False, f"JSON o'qishda xato: {e}"
-
-    if not isinstance(parsed, dict):
-        return False, "Noto'g'ri JSON tuzilmasi."
-
-    incoming_state = parsed.get("state") if isinstance(parsed.get("state"), dict) else parsed
-    incoming_decks = parsed.get("decks_meta") if isinstance(parsed.get("decks_meta"), list) else None
-
-    with state_lock:
-        cur_st = _read_state_unlocked()
-        merged = default_state()
-        merged.update(cur_st)
-
-        merged_users = dict(incoming_state.get("users") or {})
-        for k, u in (cur_st.get("users") or {}).items():
-            if k not in merged_users:
-                merged_users[k] = u
-            else:
-                inc_u = merged_users[k]
-                inc_u["quota"] = max(int(inc_u.get("quota", 2)), int(u.get("quota", 2)))
-                inc_u["views"] = max(int(inc_u.get("views", 0)), int(u.get("views", 0)))
-                inc_u["unlocked_decks"] = sorted(set(
-                    [int(x) for x in inc_u.get("unlocked_decks", [])] +
-                    [int(x) for x in u.get("unlocked_decks", [])]
-                ))
-                if not inc_u.get("phone") and u.get("phone"):
-                    inc_u["phone"] = u["phone"]
-                if u.get("accepted_terms"):
-                    inc_u["accepted_terms"] = True
-                if u.get("blocked"):
-                    inc_u["blocked"] = True
-                merged_users[k] = inc_u
-
-        merged_promos = dict(incoming_state.get("promos") or {})
-        for code, p in (cur_st.get("promos") or {}).items():
-            if code not in merged_promos:
-                merged_promos[code] = p
-
-        merged_deck_views = dict(incoming_state.get("deck_views") or {})
-        for mid, cnt in (cur_st.get("deck_views") or {}).items():
-            merged_deck_views[mid] = max(int(merged_deck_views.get(mid, 0)), int(cnt))
-
-        max_uid_from_users = max([1000] + [int(u.get("uid", 1000)) for u in merged_users.values()])
-        merged["next_uid"] = max(
-            int(incoming_state.get("next_uid", 1001)),
-            int(cur_st.get("next_uid", 1001)),
-            max_uid_from_users + 1
-        )
-        merged_deleted = sorted(set(
-            [int(x) for x in (incoming_state.get("deleted_msg_ids") or [])] +
-            [int(x) for x in (cur_st.get("deleted_msg_ids") or [])]
-        ))
-        deleted_set = set(merged_deleted)
-
-        merged["red_button_active"] = bool(incoming_state.get("red_button_active", cur_st.get("red_button_active", False)))
-        merged["deleted_msg_ids"] = merged_deleted
-        merged["users"] = merged_users
-        merged["promos"] = merged_promos
-        merged["deck_views"] = {k: v for k, v in merged_deck_views.items() if int(k) not in deleted_set}
-        merged["total_views"] = max(int(incoming_state.get("total_views", 0)), int(cur_st.get("total_views", 0)))
-
-        if source_msg_id > 0:
-            merged["backup_msg_id"] = int(source_msg_id)
-        elif int(incoming_state.get("backup_msg_id", 0)) > 0:
-            merged["backup_msg_id"] = int(incoming_state["backup_msg_id"])
-
-        _write_state_unlocked(merged)
-
-    if incoming_decks is not None:
-        with mem_lock:
-            for i in range(len(MEM_DECKS) - 1, -1, -1):
-                if int(MEM_DECKS[i].get("msg_id", 0)) in deleted_set:
-                    _drop_deck_images_unlocked(MEM_DECKS.pop(i))
-
-            existing_by_mid = {int(d.get("msg_id", 0)): d for d in MEM_DECKS}
-            for item in incoming_decks:
-                if isinstance(item, dict) and int(item.get("msg_id", 0)) > 0:
-                    mid = int(item["msg_id"])
-                    if mid not in deleted_set and mid not in existing_by_mid:
-                        MEM_DECKS.append(item)
-            save_decks_meta_unlocked()
-
-    users_cnt = len(merged["users"])
-    phones_cnt = sum(1 for u in merged["users"].values() if u.get("phone"))
-    return True, f"Obunachilar: {users_cnt} ta (kontaktli: {phones_cnt} ta), ko'rishlar: {merged['total_views']}"
-
-
-def restore_backup_from_channel2_on_startup():
-    if not CHANNEL_ID2 or not BOT_TOKEN:
-        return
-    try:
-        chat_info = bot.get_chat(CHANNEL_ID2)
-        pinned = getattr(chat_info, "pinned_message", None)
-        if pinned and getattr(pinned, "document", None):
-            doc = pinned.document
-            if (doc.file_name or "").lower().endswith(".json"):
-                f_info = bot.get_file(doc.file_id)
-                raw = bot.download_file(f_info.file_path)
-                ok, info = apply_backup_payload(raw, source_msg_id=int(pinned.message_id))
-                if ok:
-                    print(f"[CHANNEL_ID2 startup restore OK]: {info}")
-                    return
-    except Exception as e:
-        print(f"[CHANNEL_ID2 pinned restore check]: {e}")
-
-    st = load_state()
-    if st.get("users") or load_decks():
-        schedule_channel2_sync(delay=1.0)
-
-
-def _read_state_unlocked() -> dict:
-    if not os.path.exists(STATE_FILE):
-        st = default_state()
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(st, f, ensure_ascii=False, indent=2)
-        return st
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                return default_state()
-            for k, v in default_state().items():
-                data.setdefault(k, v)
-            return data
-    except Exception:
-        return default_state()
-
-
-def _write_state_unlocked(st: dict):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=2)
-
-
 def load_state() -> dict:
     with state_lock:
-        return _read_state_unlocked()
+        if not os.path.exists(STATE_FILE):
+            st = default_state()
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False, indent=2)
+            return st
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if not isinstance(data, dict):
+                    return default_state()
+                for k, v in default_state().items():
+                    data.setdefault(k, v)
+                return data
+        except Exception:
+            return default_state()
 
 
-def save_state(st: dict, sync_cloud: bool = True):
+def save_state(st: dict):
     with state_lock:
-        _write_state_unlocked(st)
-    if sync_cloud:
-        schedule_channel2_sync()
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
 
 
 def get_or_create_user(tg_user) -> dict:
@@ -477,9 +216,8 @@ def get_or_create_user(tg_user) -> dict:
             "joined_at": now
         }
         st["users"][key] = u
-        save_state(st, sync_cloud=True)
+        save_state(st)
     else:
-        changed = (u.get("name") != full_name) or (u.get("username") != username)
         u["name"] = full_name
         u["username"] = username
         u["last_active"] = now
@@ -487,7 +225,7 @@ def get_or_create_user(tg_user) -> dict:
         u.setdefault("promo_locked", False)
         if "accepted_terms" not in u:
             u["accepted_terms"] = bool(u.get("phone")) or (tg_user.id == ADMIN_ID)
-        save_state(st, sync_cloud=changed)
+        save_state(st)
     return u
 
 
@@ -522,7 +260,7 @@ def make_deck_link(tg_id: int, msg_id: int, page: int = 0) -> str:
     return f"{base_web_url()}/deck/{msg_id}?page={page}&t={tok}&tg_id={tg_id}"
 
 
-# ==================== PERSISTENT META & +180 -1 LRU RAM CACHE ====================
+# ==================== PERSISTENT META & LRU RAM IMAGE MANAGEMENT ====================
 
 def save_decks_meta_unlocked():
     meta_list = []
@@ -581,20 +319,16 @@ def get_deck_by_msg_id(msg_id: int):
 
 
 def put_mem_image(img: Image.Image, key_base: str) -> str:
-    """
-    Rasmni WEBP ga o'giradi va +180 -1 (LRU) tizimida RAMda saqlaydi.
-    181-sahifa qo'shilganda eng uzoq ishlatilmagan 1 ta sahifa avtomatik o'chiriladi.
-    """
     if img.mode not in ("RGB", "RGBA"):
         img = img.convert("RGB")
-    max_w = 1280
+    max_w = 1360
     if img.width > max_w:
         ratio = max_w / float(img.width)
         new_h = max(1, int(img.height * ratio))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, "WEBP", quality=80, method=4)
-    key = key_base if key_base.endswith(".webp") else f"{key_base}.webp"
+    img.save(buf, "WEBP", quality=82, method=4)
+    key = f"{key_base}.webp"
     with mem_lock:
         if key in MEM_IMAGES:
             MEM_IMAGES.pop(key, None)
@@ -619,43 +353,9 @@ def _drop_deck_images_unlocked(deck: dict):
             MEM_IMAGES.pop(img_key, None)
 
 
-def _cleanup_disk_cache_for_msg(msg_id: int):
-    for suffix in (f"doc_{msg_id}_", f"native_{msg_id}.pdf"):
-        try:
-            for fn in os.listdir(TMP_DIR):
-                if fn.startswith(suffix) or fn == suffix:
-                    os.remove(os.path.join(TMP_DIR, fn))
-        except Exception:
-            pass
-
-
-def _trim_disk_doc_cache():
-    """Diskda ko'pi bilan MAX_DISK_CACHED_DOCS ta oxirgi dars faylini qoldiradi."""
-    try:
-        entries = []
-        for fn in os.listdir(TMP_DIR):
-            fp = os.path.join(TMP_DIR, fn)
-            if os.path.isfile(fp):
-                entries.append((os.path.getmtime(fp), fp))
-        entries.sort(reverse=True)
-        for _, old_fp in entries[MAX_DISK_CACHED_DOCS * 2:]:
-            try:
-                os.remove(old_fp)
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-
-def _cleanup_user_unlocked_msg_id(msg_id: int, mark_deleted: bool = False):
+def _cleanup_user_unlocked_msg_id(msg_id: int):
     st = load_state()
     changed = False
-    if mark_deleted and int(msg_id) > 0:
-        del_list = [int(x) for x in st.get("deleted_msg_ids", [])]
-        if int(msg_id) not in del_list:
-            del_list.append(int(msg_id))
-            st["deleted_msg_ids"] = sorted(del_list)
-            changed = True
     for u in st.get("users", {}).values():
         ul = u.get("unlocked_decks", [])
         if msg_id in ul:
@@ -665,10 +365,10 @@ def _cleanup_user_unlocked_msg_id(msg_id: int, mark_deleted: bool = False):
         st["deck_views"].pop(str(msg_id), None)
         changed = True
     if changed:
-        save_state(st, sync_cloud=True)
+        save_state(st)
 
 
-def remove_deck_by_msg_id(msg_id: int, mark_deleted: bool = True) -> str:
+def remove_deck_by_msg_id(msg_id: int) -> str:
     removed_title = ""
     with mem_lock:
         for i, d in enumerate(MEM_DECKS):
@@ -678,41 +378,21 @@ def remove_deck_by_msg_id(msg_id: int, mark_deleted: bool = True) -> str:
                 removed_title = removed.get("title", "")
                 save_decks_meta_unlocked()
                 break
-    _cleanup_disk_cache_for_msg(int(msg_id))
-    if removed_title or mark_deleted:
-        _cleanup_user_unlocked_msg_id(int(msg_id), mark_deleted=mark_deleted)
-        schedule_channel2_sync()
+    if removed_title:
+        _cleanup_user_unlocked_msg_id(int(msg_id))
     return removed_title
 
 
-def delete_lesson_and_channel_file(msg_id: int) -> tuple[bool, str, str]:
-    deck = get_deck_by_msg_id(msg_id)
-    title = deck.get("title", f"Dars #{msg_id}") if deck else f"Dars #{msg_id}"
-    channel_note = "Veb va 2-kanal bazasidan o'chirildi"
-
-    if CHANNEL_ID1 and int(msg_id) > 0:
-        try:
-            bot.delete_message(chat_id=CHANNEL_ID1, message_id=int(msg_id))
-            channel_note = "1-kanal, veb va 2-kanal bazasidan butunlay o'chirildi"
-        except Exception as e:
-            err_txt = str(e).lower()
-            if "message to delete not found" in err_txt or "message_id_invalid" in err_txt:
-                channel_note = "Kanalda avval o'chirilgan ekan, bazadan tozalandi"
-            else:
-                channel_note = "Veb va 2-kanal bazasidan o'chirildi (1-kanalda 48 soat o'tgani sababli qoldi, lekin qayta o'qilmaydi)"
-
-    removed_title = remove_deck_by_msg_id(int(msg_id), mark_deleted=True)
-    sync_backup_to_channel2()
-    final_title = removed_title or title
-    return True, final_title, channel_note
-
-
 def check_channel_post_exists(msg_id: int):
-    if not CHANNEL_ID1 or msg_id <= 0:
+    """
+    Kanaldagi xabar o'chirilgan-o'chirilmaganini ADMIN_ID ga hech qanday fayl/xabar
+    yubormasdan tekshiradi.
+    """
+    if not CHANNEL_ID or msg_id <= 0:
         return None
     try:
         bot.edit_message_reply_markup(
-            chat_id=CHANNEL_ID1,
+            chat_id=CHANNEL_ID,
             message_id=int(msg_id),
             reply_markup=None
         )
@@ -742,6 +422,112 @@ def verify_channel_posts_alive() -> int:
             if remove_deck_by_msg_id(msg_id):
                 removed_cnt += 1
     return removed_cnt
+
+
+def hydrate_deck_images_if_needed(msg_id: int) -> bool:
+    """
+    RAM keshda slaydlar bo'lmasa, ADMIN_ID ga nusxa yubormasdan saqlangan file_id
+    orqali to'g'ridan-to'g'ri yuklab sahifalarni tayyorlaydi.
+    """
+    deck = get_deck_by_msg_id(msg_id)
+    if deck is None:
+        return False
+
+    slides = deck.get("slides", [])
+    if slides:
+        with mem_lock:
+            all_present = all(s.get("image") in MEM_IMAGES for s in slides)
+        if all_present:
+            return True
+
+    with hydration_lock:
+        deck = get_deck_by_msg_id(msg_id)
+        if deck is None:
+            return False
+        slides = deck.get("slides", [])
+        if slides:
+            with mem_lock:
+                if all(s.get("image") in MEM_IMAGES for s in slides):
+                    return True
+
+        status = check_channel_post_exists(msg_id)
+        if status is False:
+            remove_deck_by_msg_id(msg_id)
+            return False
+
+        file_id = (deck.get("file_id") or "").strip()
+        media_type = (deck.get("media_type") or "").strip()
+        if not file_id:
+            return False
+
+        try:
+            file_info = bot.get_file(file_id)
+            raw_bytes = bot.download_file(file_info.file_path)
+        except Exception as e:
+            print(f"[Hydration download error msg_id={msg_id}]: {e}")
+            return False
+
+        raw_caption = (deck.get("caption") or "").strip()
+
+        if media_type == "photo" or deck.get("doc_type") == "img":
+            try:
+                topic_title, note = parse_topic_meta(raw_caption, deck.get("title") or "Kanal rasmlari")
+                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                out = put_mem_image(img, f"p_{msg_id}")
+                pages = [{"title": note or topic_title, "image": out}]
+                add_slides_to_topic(
+                    topic_title, pages, msg_id=msg_id,
+                    file_name=deck.get("file_name") or topic_title,
+                    doc_type="img", raw_caption=raw_caption,
+                    file_id=file_id, media_type="photo"
+                )
+                return True
+            except Exception as e:
+                print(f"[Hydration photo error]: {e}")
+                return False
+
+        fname = deck.get("file_name") or f"file_{msg_id}"
+        ext = os.path.splitext(fname)[1].lower()
+        doc_type = ext.lstrip(".") or deck.get("doc_type", "")
+        file_title = clean_topic_name(os.path.splitext(fname)[0])
+        local_doc = os.path.join(TMP_DIR, f"{msg_id}_{fname}")
+
+        try:
+            with open(local_doc, "wb") as f:
+                f.write(raw_bytes)
+
+            inside_title = extract_topic_from_doc(local_doc, ext)
+            fallback_topic = deck.get("title") or file_title or inside_title or "Yangi dars"
+            topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
+
+            prefix = f"d_{msg_id}"
+            if ext == ".pdf":
+                pages = process_pdf(local_doc, prefix, topic_title)
+            elif ext == ".pptx":
+                pages = process_pptx(local_doc, prefix, topic_title)
+            elif ext == ".docx":
+                pages = process_docx(local_doc, prefix, topic_title)
+            elif ext == ".xlsx":
+                pages = process_xlsx(local_doc, prefix, topic_title)
+            else:
+                out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", f"{prefix}_info")
+                pages = [{"title": fname, "image": out}]
+
+            add_slides_to_topic(
+                topic_title, pages, msg_id=msg_id,
+                file_name=fname, doc_type=doc_type, raw_caption=raw_caption,
+                file_id=file_id, media_type="document"
+            )
+            return True
+        except Exception as e:
+            print(f"[Hydration doc error]: {e}")
+            return False
+        finally:
+            try:
+                if os.path.exists(local_doc):
+                    os.remove(local_doc)
+            except Exception:
+                pass
 
 
 def channel_sync_loop():
@@ -827,7 +613,7 @@ def render_text_slide_webp(title: str, body: str, key_base: str, page_num: int =
     return put_mem_image(img, key_base)
 
 
-# ==================== ON-DEMAND SINGLE-PAGE RENDERING ENGINE (ZERO 502 RAM PROTECTION) ====================
+# ==================== ORIGINAL BACKGROUND / DESIGN CONVERTERS ====================
 
 def find_soffice():
     path = shutil.which("soffice") or shutil.which("libreoffice")
@@ -894,9 +680,10 @@ def convert_office_via_com(file_path: str, pdf_out: str, ext: str) -> bool:
         pythoncom.CoUninitialize()
 
 
-def convert_to_pdf_native(file_path: str, ext: str, pdf_out: str) -> str:
-    if os.path.exists(pdf_out) and os.path.getsize(pdf_out) > 0:
-        return pdf_out
+def convert_to_pdf_native(file_path: str, ext: str, prefix: str) -> str:
+    pdf_out = os.path.join(TMP_DIR, f"{prefix}_native.pdf")
+    if os.path.exists(pdf_out):
+        os.remove(pdf_out)
 
     soffice = find_soffice()
     if soffice:
@@ -986,333 +773,6 @@ def parse_topic_meta(raw_text: str, fallback_topic: str):
     return topic_title, note
 
 
-def ensure_local_source_file(msg_id: int) -> tuple[str, str]:
-    """
-    Asl hujjatni (PDF/PPTX/DOCX/XLSX) vaqtinchalik disk keshida tayyorlaydi.
-    Barcha sahifalarni RAMga yuklamaydi — faqat kerakli sahifani kesib olish uchun ishlatiladi.
-    """
-    deck = get_deck_by_msg_id(msg_id)
-    if deck is None:
-        return "", ""
-
-    fname = deck.get("file_name") or f"file_{msg_id}"
-    ext = os.path.splitext(fname)[1].lower()
-    safe_fname = re.sub(r"[^A-Za-z0-9._\-]", "_", fname)
-    local_doc = os.path.join(TMP_DIR, f"doc_{msg_id}_{safe_fname}")
-    native_pdf = os.path.join(TMP_DIR, f"native_{msg_id}.pdf")
-
-    if ext == ".pdf" and os.path.exists(local_doc) and os.path.getsize(local_doc) > 0:
-        os.utime(local_doc, None)
-        return local_doc, ".pdf"
-
-    if ext in (".pptx", ".docx", ".xlsx"):
-        if os.path.exists(native_pdf) and os.path.getsize(native_pdf) > 0:
-            os.utime(native_pdf, None)
-            return native_pdf, ".pdf"
-        if os.path.exists(local_doc) and os.path.getsize(local_doc) > 0:
-            os.utime(local_doc, None)
-            return local_doc, ext
-
-    lk = _get_doc_lock(msg_id)
-    with lk:
-        if ext == ".pdf" and os.path.exists(local_doc) and os.path.getsize(local_doc) > 0:
-            return local_doc, ".pdf"
-        if ext in (".pptx", ".docx", ".xlsx"):
-            if os.path.exists(native_pdf) and os.path.getsize(native_pdf) > 0:
-                return native_pdf, ".pdf"
-            if os.path.exists(local_doc) and os.path.getsize(local_doc) > 0:
-                return local_doc, ext
-
-        file_id = (deck.get("file_id") or "").strip()
-        if not file_id:
-            return "", ""
-
-        try:
-            file_info = bot.get_file(file_id)
-            raw_bytes = bot.download_file(file_info.file_path)
-            with open(local_doc, "wb") as f:
-                f.write(raw_bytes)
-        except Exception as e:
-            print(f"[Source file download error msg_id={msg_id}]: {e}")
-            return "", ""
-
-        if ext in (".pptx", ".docx", ".xlsx"):
-            conv = convert_to_pdf_native(local_doc, ext, native_pdf)
-            if conv:
-                try:
-                    os.remove(local_doc)
-                except Exception:
-                    pass
-                _trim_disk_doc_cache()
-                return conv, ".pdf"
-
-        _trim_disk_doc_cache()
-        return local_doc, ext
-
-
-def build_slides_metadata_only(file_path: str, ext: str, msg_id: int, topic_title: str, fname: str) -> list:
-    """
-    Fayl yuklanganda butun hujjatni RAMga render qilmasdan, faqat sahifalar ro'yxati
-    va nomlarini tezkor yaratadi (RAM sarfi ~0 MB).
-    """
-    prefix = f"d_{msg_id}"
-
-    if ext in (".pptx", ".docx", ".xlsx"):
-        native_pdf = os.path.join(TMP_DIR, f"native_{msg_id}.pdf")
-        conv = convert_to_pdf_native(file_path, ext, native_pdf)
-        if conv:
-            file_path = conv
-            ext = ".pdf"
-
-    if ext == ".pdf" and fitz is not None:
-        doc = fitz.open(file_path)
-        total = max(1, len(doc))
-        doc.close()
-        return [
-            {"title": f"{topic_title} — {i+1}/{total}-bet", "image": f"{prefix}_p{i+1}.webp"}
-            for i in range(total)
-        ]
-
-    if ext == ".pptx" and Presentation is not None:
-        prs = Presentation(file_path)
-        total = max(1, len(prs.slides))
-        slides = []
-        for idx, slide in enumerate(prs.slides):
-            s_title = ""
-            for shape in slide.shapes:
-                if shape.has_text_frame and shape.text_frame.text.strip():
-                    s_title = shape.text_frame.text.strip().splitlines()[0]
-                    break
-            s_title = s_title or f"{topic_title} — Slayd {idx+1}"
-            slides.append({"title": f"{s_title[:45]} ({idx+1}/{total})", "image": f"{prefix}_s{idx+1}.webp"})
-        return slides
-
-    if ext == ".docx" and docx is not None:
-        d = docx.Document(file_path)
-        chunks_cnt = 0
-        buf_len = 0
-        for p in d.paragraphs:
-            txt = p.text.strip()
-            if not txt:
-                continue
-            if buf_len + len(txt) + 2 > 950 and buf_len > 0:
-                chunks_cnt += 1
-                buf_len = len(txt)
-            else:
-                buf_len += len(txt) + 2
-        if buf_len > 0:
-            chunks_cnt += 1
-        total = max(1, chunks_cnt)
-        return [
-            {"title": f"{topic_title} — {i+1}/{total}", "image": f"{prefix}_doc{i+1}.webp"}
-            for i in range(total)
-        ]
-
-    if ext == ".xlsx" and openpyxl is not None:
-        wb = openpyxl.load_workbook(file_path, read_only=True)
-        sheets = list(wb.sheetnames)
-        wb.close()
-        total = max(1, len(sheets))
-        return [
-            {"title": f"{s_name} ({i+1}/{total})", "image": f"{prefix}_xl{i+1}.webp"}
-            for i, s_name in enumerate(sheets)
-        ]
-
-    return [{"title": fname, "image": f"{prefix}_info.webp"}]
-
-
-def render_single_page_on_demand(msg_id: int, filename: str) -> bytes | None:
-    """
-    Aynan so'ralgan sahifani (masalan d_15_p4.webp) render qiladi va +180 -1 RAM keshga qo'yadi.
-    Butun PDFni render qilmagani uchun RAM hech qachon to'lib qolmaydi (502 bo'lmaydi).
-    """
-    raw = get_mem_image_lru(filename)
-    if raw is not None:
-        return raw
-
-    if int(msg_id) in set(int(x) for x in load_state().get("deleted_msg_ids", [])):
-        remove_deck_by_msg_id(msg_id, mark_deleted=True)
-        return None
-
-    deck = get_deck_by_msg_id(msg_id)
-    if deck is None:
-        return None
-
-    p_lk = _get_page_lock(f"{msg_id}:{filename}")
-    with p_lk:
-        raw = get_mem_image_lru(filename)
-        if raw is not None:
-            return raw
-
-        slides = deck.get("slides", [])
-        page_idx = 0
-        for idx, s in enumerate(slides):
-            if s.get("image") == filename:
-                page_idx = idx
-                break
-        else:
-            m = re.search(r"_(?:p|s|doc|xl)(\d+)\.webp$", filename)
-            if m:
-                page_idx = max(0, int(m.group(1)) - 1)
-
-        total_pages = max(1, len(slides))
-        topic_title = deck.get("title") or "Dars"
-        media_type = (deck.get("media_type") or "").strip()
-
-        # 1. Rasm post bo'lsa
-        if media_type == "photo" or deck.get("doc_type") == "img":
-            file_id = (deck.get("file_id") or "").strip()
-            if not file_id:
-                return None
-            try:
-                f_info = bot.get_file(file_id)
-                img_bytes = bot.download_file(f_info.file_path)
-                img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-                put_mem_image(img, filename)
-                return get_mem_image_lru(filename)
-            except Exception as e:
-                print(f"[Photo on-demand error]: {e}")
-                return None
-
-        # 2. Hujjat (PDF / PPTX / DOCX / XLSX) dan aynan 1 ta sahifani render qilish
-        src_path, actual_ext = ensure_local_source_file(msg_id)
-        if not src_path or not os.path.exists(src_path):
-            return None
-
-        try:
-            if actual_ext == ".pdf" and fitz is not None:
-                doc = fitz.open(src_path)
-                if len(doc) == 0:
-                    doc.close()
-                    return None
-                safe_idx = max(0, min(page_idx, len(doc) - 1))
-                pix = doc[safe_idx].get_pixmap(dpi=130)
-                pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                doc.close()
-                put_mem_image(pil_img, filename)
-                return get_mem_image_lru(filename)
-
-            if actual_ext == ".pptx" and Presentation is not None:
-                prs = Presentation(src_path)
-                if not prs.slides:
-                    return None
-                safe_idx = max(0, min(page_idx, len(prs.slides) - 1))
-                slide = prs.slides[safe_idx]
-                texts = []
-                bg_img = None
-                for shape in slide.shapes:
-                    if shape.has_text_frame:
-                        t = shape.text_frame.text.strip()
-                        if t:
-                            texts.append(t)
-                    if shape.shape_type == 13 and bg_img is None:
-                        try:
-                            bg_img = Image.open(io.BytesIO(shape.image.blob)).convert("RGB")
-                        except Exception:
-                            pass
-                slide_title = texts[0] if texts else f"{topic_title} — Slayd {safe_idx + 1}"
-                body_txt = "\n\n".join(texts[1:]) if len(texts) > 1 else ("\n\n".join(texts) if texts else "")
-                if bg_img is not None:
-                    canvas = bg_img.resize((1280, 720))
-                    if body_txt:
-                        overlay = Image.new("RGBA", (1280, 720), (15, 23, 42, 165))
-                        canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
-                        draw = ImageDraw.Draw(canvas)
-                        t_font = get_font(32, bold=True)
-                        b_font = get_font(25, bold=False)
-                        draw.text((48, 36), slide_title[:60], fill=(255, 255, 255), font=t_font)
-                        y = 100
-                        for line in wrap_lines(draw, body_txt, b_font, 1180):
-                            if y > 650:
-                                break
-                            draw.text((48, y), line, fill=(241, 245, 249), font=b_font)
-                            y += 34
-                    put_mem_image(canvas, filename)
-                else:
-                    render_text_slide_webp(slide_title, body_txt or "Slayd tasviri", filename, safe_idx + 1, total_pages)
-                return get_mem_image_lru(filename)
-
-            if actual_ext == ".docx" and docx is not None:
-                d = docx.Document(src_path)
-                chunks = []
-                buf = ""
-                for p in d.paragraphs:
-                    txt = p.text.strip()
-                    if not txt:
-                        continue
-                    if len(buf) + len(txt) + 2 > 950 and buf:
-                        chunks.append(buf)
-                        buf = txt
-                    else:
-                        buf = f"{buf}\n\n{txt}" if buf else txt
-                if buf:
-                    chunks.append(buf)
-                if not chunks:
-                    chunks = ["Hujjatda matn topilmadi."]
-                safe_idx = max(0, min(page_idx, len(chunks) - 1))
-                render_text_slide_webp(
-                    f"{topic_title} ({safe_idx+1}/{len(chunks)})",
-                    chunks[safe_idx],
-                    filename,
-                    safe_idx + 1,
-                    len(chunks)
-                )
-                return get_mem_image_lru(filename)
-
-            if actual_ext == ".xlsx" and openpyxl is not None:
-                wb = openpyxl.load_workbook(src_path, data_only=True)
-                sheets = wb.sheetnames
-                safe_idx = max(0, min(page_idx, len(sheets) - 1))
-                s_name = sheets[safe_idx]
-                ws = wb[s_name]
-                rows_txt = []
-                for r in list(ws.iter_rows(values_only=True))[:22]:
-                    vals = [str(c) if c is not None else "" for c in r]
-                    if any(vals):
-                        rows_txt.append(" | ".join(vals[:8]))
-                wb.close()
-                body = "\n".join(rows_txt) if rows_txt else "Bo'sh jadval varag'i."
-                render_text_slide_webp(f"{topic_title} — {s_name}", body, filename, safe_idx + 1, max(1, len(sheets)))
-                return get_mem_image_lru(filename)
-
-            fname = deck.get("file_name") or topic_title
-            render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {actual_ext}", filename)
-            return get_mem_image_lru(filename)
-        except Exception as e:
-            print(f"[On-demand page render error msg_id={msg_id}, file={filename}]: {e}")
-            return None
-
-
-def warm_neighbor_pages_async(msg_id: int, page_idx: int):
-    """Tanlangan sahifaning -1, +1, +2 qo'shni sahifalarini fonda tayyorlab turadi."""
-    deck = get_deck_by_msg_id(msg_id)
-    if not deck:
-        return
-    slides = deck.get("slides", [])
-    if not slides:
-        return
-
-    targets = []
-    for delta in (1, 2, -1):
-        ni = page_idx + delta
-        if 0 <= ni < len(slides):
-            img_name = slides[ni].get("image")
-            if img_name and get_mem_image_lru(img_name) is None:
-                targets.append(img_name)
-
-    if not targets:
-        return
-
-    def _bg():
-        for img_name in targets:
-            try:
-                render_single_page_on_demand(msg_id, img_name)
-            except Exception:
-                pass
-
-    threading.Thread(target=_bg, daemon=True).start()
-
-
 def add_slides_to_topic(
     topic_title: str,
     new_pages: list,
@@ -1371,23 +831,156 @@ def add_slides_to_topic(
                 _cleanup_user_unlocked_msg_id(old_msg_id)
 
         save_decks_meta_unlocked()
-
-    if int(msg_id) > 0:
-        st = load_state()
-        del_list = [int(x) for x in st.get("deleted_msg_ids", [])]
-        if int(msg_id) in del_list:
-            st["deleted_msg_ids"] = [x for x in del_list if x != int(msg_id)]
-            save_state(st, sync_cloud=False)
-
-    schedule_channel2_sync()
-    with mem_lock:
-        for d in MEM_DECKS:
-            if int(d.get("msg_id", 0)) == int(msg_id):
-                return len(d.get("slides", []))
-    return len(new_pages)
+        return len(target["slides"])
 
 
-# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB 120 + PREFETCH -1/+2 + ALL) ====================
+def process_pdf(file_path: str, prefix: str, topic_title: str) -> list:
+    pages = []
+    if fitz is None:
+        out = render_text_slide_webp(topic_title, "pymupdf (fitz) kutubxonasi o'rnatilmagan.", f"{prefix}_err")
+        return [{"title": topic_title, "image": out}]
+
+    doc = fitz.open(file_path)
+    total = len(doc)
+    for i, page in enumerate(doc):
+        pix = page.get_pixmap(dpi=135)
+        pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        out = put_mem_image(pil_img, f"{prefix}_p{i+1}")
+        pages.append({"title": f"{topic_title} — {i+1}/{total}-bet", "image": out})
+    doc.close()
+    return pages
+
+
+def process_pptx(file_path: str, prefix: str, topic_title: str) -> list:
+    native_pdf = convert_to_pdf_native(file_path, ".pptx", prefix)
+    if native_pdf and fitz is not None:
+        pages = process_pdf(native_pdf, prefix, topic_title)
+        try:
+            os.remove(native_pdf)
+        except Exception:
+            pass
+        return pages
+
+    pages = []
+    if Presentation is None:
+        out = render_text_slide_webp(topic_title, "python-pptx kutubxonasi o'rnatilmagan.", f"{prefix}_err")
+        return [{"title": topic_title, "image": out}]
+
+    prs = Presentation(file_path)
+    total = len(prs.slides)
+    for idx, slide in enumerate(prs.slides):
+        texts = []
+        bg_img = None
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                t = shape.text_frame.text.strip()
+                if t:
+                    texts.append(t)
+            if shape.shape_type == 13 and bg_img is None:
+                try:
+                    bg_img = Image.open(io.BytesIO(shape.image.blob)).convert("RGB")
+                except Exception:
+                    pass
+
+        out_base = f"{prefix}_s{idx+1}"
+        slide_title = texts[0] if texts else f"{topic_title} — Slayd {idx+1}"
+        body_txt = "\n\n".join(texts[1:]) if len(texts) > 1 else ("\n\n".join(texts) if texts else "")
+
+        if bg_img is not None:
+            canvas = bg_img.resize((1280, 720))
+            if body_txt:
+                overlay = Image.new("RGBA", (1280, 720), (15, 23, 42, 165))
+                canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+                draw = ImageDraw.Draw(canvas)
+                t_font = get_font(32, bold=True)
+                b_font = get_font(25, bold=False)
+                draw.text((48, 36), slide_title[:60], fill=(255, 255, 255), font=t_font)
+                y = 100
+                for line in wrap_lines(draw, body_txt, b_font, 1180):
+                    if y > 650:
+                        break
+                    draw.text((48, y), line, fill=(241, 245, 249), font=b_font)
+                    y += 34
+            out = put_mem_image(canvas, out_base)
+        else:
+            out = render_text_slide_webp(slide_title, body_txt or "Slayd tasviri", out_base, idx + 1, max(1, total))
+
+        pages.append({"title": f"{slide_title[:45]} ({idx+1}/{max(1, total)})", "image": out})
+    return pages
+
+
+def process_docx(file_path: str, prefix: str, topic_title: str) -> list:
+    native_pdf = convert_to_pdf_native(file_path, ".docx", prefix)
+    if native_pdf and fitz is not None:
+        pages = process_pdf(native_pdf, prefix, topic_title)
+        try:
+            os.remove(native_pdf)
+        except Exception:
+            pass
+        return pages
+
+    pages = []
+    if docx is None:
+        out = render_text_slide_webp(topic_title, "python-docx kutubxonasi o'rnatilmagan.", f"{prefix}_err")
+        return [{"title": topic_title, "image": out}]
+
+    d = docx.Document(file_path)
+    chunks = []
+    buf = ""
+    for p in d.paragraphs:
+        txt = p.text.strip()
+        if not txt:
+            continue
+        if len(buf) + len(txt) + 2 > 950 and buf:
+            chunks.append(buf)
+            buf = txt
+        else:
+            buf = f"{buf}\n\n{txt}" if buf else txt
+    if buf:
+        chunks.append(buf)
+    if not chunks:
+        chunks = ["Hujjatda matn topilmadi."]
+
+    total = len(chunks)
+    for i, ch in enumerate(chunks):
+        out = render_text_slide_webp(f"{topic_title} ({i+1}/{total})", ch, f"{prefix}_doc{i+1}", i + 1, total)
+        pages.append({"title": f"{topic_title} — {i+1}/{total}", "image": out})
+    return pages
+
+
+def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
+    native_pdf = convert_to_pdf_native(file_path, ".xlsx", prefix)
+    if native_pdf and fitz is not None:
+        pages = process_pdf(native_pdf, prefix, topic_title)
+        try:
+            os.remove(native_pdf)
+        except Exception:
+            pass
+        return pages
+
+    pages = []
+    if openpyxl is None:
+        out = render_text_slide_webp(topic_title, "openpyxl kutubxonasi o'rnatilmagan.", f"{prefix}_err")
+        return [{"title": topic_title, "image": out}]
+
+    wb = openpyxl.load_workbook(file_path, data_only=True)
+    sheets = wb.sheetnames
+    total = len(sheets)
+    for i, s_name in enumerate(sheets):
+        ws = wb[s_name]
+        rows_txt = []
+        for r in list(ws.iter_rows(values_only=True))[:22]:
+            vals = [str(c) if c is not None else "" for c in r]
+            if any(vals):
+                rows_txt.append(" | ".join(vals[:8]))
+        body = "\n".join(rows_txt) if rows_txt else "Bo'sh jadval varag'i."
+        out = render_text_slide_webp(f"{topic_title} — {s_name}", body, f"{prefix}_xl{i+1}", i + 1, max(1, total))
+        pages.append({"title": f"{s_name} ({i+1}/{max(1, total)})", "image": out})
+    wb.close()
+    return pages
+
+
+# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS + STATIC WATERMARK GRID) ====================
 
 WEB_TEMPLATE = """<!doctype html>
 <html lang="uz">
@@ -1421,9 +1014,6 @@ WEB_TEMPLATE = """<!doctype html>
     .web-btn.primary:hover { background: #1d4ed8; }
     .web-btn.success { background: #16a34a; border-color: #16a34a; color: #fff; }
     .web-btn.success:hover { background: #15803d; }
-    .web-btn.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
-    .web-btn.danger:hover { background: #b91c1c; }
-    .web-btn:disabled { opacity: 0.55; pointer-events: none; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 14px; margin-bottom: 16px; }
     .lesson-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 10px; border-bottom: 1px solid #334155; }
     .lesson-row:last-child { border-bottom: none; }
@@ -1434,7 +1024,7 @@ WEB_TEMPLATE = """<!doctype html>
       border-radius: 6px; background: #334155; color: #93c5fd; margin-left: 6px; text-transform: uppercase;
     }
     .lesson-meta { color: #94a3b8; font-size: 13px; margin-top: 4px; }
-    .num-btns { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+    .num-btns { display: flex; flex-wrap: wrap; gap: 7px; }
     .num-btn {
       display: inline-flex; align-items: center; justify-content: center;
       min-width: 38px; height: 38px; padding: 0 11px; border-radius: 9px;
@@ -1442,13 +1032,7 @@ WEB_TEMPLATE = """<!doctype html>
       border: none; cursor: pointer; transition: background .12s;
     }
     .num-btn:hover { background: #1d4ed8; }
-    .num-btn.cached { background: #0f766e; }
-    .num-btn.active { background: #16a34a; box-shadow: 0 0 0 2px #86efac; }
-    .admin-del-row { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
-    .admin-deck-footer {
-      margin-top: 16px; padding-top: 14px; border-top: 1px solid #334155;
-      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
-    }
+    .num-btn.active { background: #16a34a; }
     .slide-stage {
       position: relative;
       width: 100%; min-height: 260px; border-radius: 12px; overflow: hidden;
@@ -1460,10 +1044,11 @@ WEB_TEMPLATE = """<!doctype html>
       width: 100%; max-height: 78vh; object-fit: contain; display: block;
       pointer-events: none;
     }
+
     .loader-pill {
       position: absolute;
       top: 10px; right: 10px; z-index: 12;
-      background: rgba(15, 23, 42, 0.88);
+      background: rgba(15, 23, 42, 0.85);
       border: 1px solid #334155;
       color: #93c5fd;
       font-size: 12px; font-weight: 600;
@@ -1521,20 +1106,13 @@ WEB_TEMPLATE = """<!doctype html>
         {% for d in decks %}
           {% set idx = loop.index0 %}
           {% set count = d.slides|length %}
-          <div class="lesson-row" id="lesson-row-{{ d.msg_id }}">
-            <div style="flex:1; min-width:220px;">
+          <div class="lesson-row">
+            <div>
               <a class="topic-link" href="/deck/{{ d.msg_id }}?page=0&t={{ token }}">
                 {{ idx + 1 }}. {{ d.title }}
                 {% if d.doc_type %}<span class="badge">{{ d.doc_type }}</span>{% endif %}
               </a>
               <div class="lesson-meta">Sahifalar soni: {{ count }} ta</div>
-              {% if is_admin %}
-                <div class="admin-del-row">
-                  <button type="button" class="web-btn danger js-del-lesson" data-mid="{{ d.msg_id }}" data-redirect="0">
-                    🗑 Dars va kanal faylini o'chirish
-                  </button>
-                </div>
-              {% endif %}
             </div>
             <div class="num-btns">
               {% for s in d.slides %}
@@ -1557,7 +1135,7 @@ WEB_TEMPLATE = """<!doctype html>
         <button type="button" class="web-btn" onclick="goPage(SLIDES.length - 1)">⏭ Oxirgi bet</button>
       </div>
       <div class="btn-group">
-        <button type="button" class="web-btn" id="prefetchAllBtn" onclick="prefetchAllToPhone()">📥 Hammasini keshga yuklash ({{ total }} bet)</button>
+        <button type="button" class="web-btn" id="prefetchAllBtn" onclick="prefetchAllToPhone()">📥 Telefon keshiga saqlash</button>
         <button type="button" class="web-btn primary" onclick="toggleFullscreen()">⛶ Kattalashtirish</button>
         <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga qaytish</button>
       </div>
@@ -1565,7 +1143,7 @@ WEB_TEMPLATE = """<!doctype html>
     <div class="card">
       <div class="status-row">
         <div class="id-pill">🛡 Himoyalangan ko'rish • ID: {{ user_uid }}</div>
-        <div class="cache-pill" id="cacheStatus">⚡ Telefon xotirasi (120 betgacha) tayyor</div>
+        <div class="cache-pill" id="cacheStatus">⚡ Telefon xotirasi tayyor</div>
       </div>
       <h1 id="headTitle">{{ deck.title }} — Sahifa {{ page_idx + 1 }} / {{ total }}</h1>
       <div class="num-btns" id="numBtns" style="margin-bottom: 14px;">
@@ -1574,7 +1152,7 @@ WEB_TEMPLATE = """<!doctype html>
         {% endfor %}
       </div>
       <div class="slide-stage" id="slideStage">
-        <div class="loader-pill" id="loaderPill">Sahifa yuklanmoqda...</div>
+        <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
         <canvas id="slideCanvas" class="viewer-canvas"></canvas>
       </div>
       <div class="nav-bar">
@@ -1582,14 +1160,6 @@ WEB_TEMPLATE = """<!doctype html>
         <span id="captionText"><strong>{{ page_idx + 1 }} / {{ total }}</strong> — {{ slide.title }}</span>
         <button type="button" id="nextBtn" class="nav-btn primary" onclick="goPage(curIdx + 1)">Keyingi ➡️</button>
       </div>
-      {% if is_admin %}
-        <div class="admin-deck-footer">
-          <span style="color:#94a3b8; font-size:13px;">👑 Admin boshqaruvi (kanaldan ham o'chadi):</span>
-          <button type="button" class="web-btn danger js-del-lesson" data-mid="{{ deck.msg_id }}" data-redirect="1">
-            🗑 Dars va kanal faylini o'chirish
-          </button>
-        </div>
-      {% endif %}
     </div>
     <script>
       const DECK_TITLE = {{ deck.title | tojson }};
@@ -1601,15 +1171,13 @@ WEB_TEMPLATE = """<!doctype html>
       const memBlobCache = {};
       const inflight = {};
 
-      // ===== 1. TELEFON XOTIRASI (IndexedDB — 120 ta sahifagacha saqlanadi, Web oyna yopilsa ham o'chmaydi) =====
+      // ===== 1. TELEFON BRAUZER XOTIRASI (IndexedDB) =====
       const DB_NAME = 'lesson_client_cache_v1';
       const STORE_NAME = 'slides';
       const MAX_PHONE_ITEMS = 120;
-      let dbPromise = null;
 
       function openPhoneDB() {
-        if (dbPromise) return dbPromise;
-        dbPromise = new Promise((resolve) => {
+        return new Promise((resolve) => {
           if (!window.indexedDB) return resolve(null);
           const req = indexedDB.open(DB_NAME, 1);
           req.onupgradeneeded = (e) => {
@@ -1622,7 +1190,6 @@ WEB_TEMPLATE = """<!doctype html>
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => resolve(null);
         });
-        return dbPromise;
       }
 
       async function getFromPhoneDB(key) {
@@ -1630,22 +1197,18 @@ WEB_TEMPLATE = """<!doctype html>
         const db = await openPhoneDB();
         if (!db) return null;
         return new Promise((resolve) => {
-          try {
-            const tx = db.transaction(STORE_NAME, 'readonly');
-            const req = tx.objectStore(STORE_NAME).get(key);
-            req.onsuccess = () => {
-              const rec = req.result;
-              if (rec && rec.blob) {
-                memBlobCache[key] = rec.blob;
-                resolve(rec.blob);
-              } else {
-                resolve(null);
-              }
-            };
-            req.onerror = () => resolve(null);
-          } catch (e) {
-            resolve(null);
-          }
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get(key);
+          req.onsuccess = () => {
+            const rec = req.result;
+            if (rec && rec.blob) {
+              memBlobCache[key] = rec.blob;
+              resolve(rec.blob);
+            } else {
+              resolve(null);
+            }
+          };
+          req.onerror = () => resolve(null);
         });
       }
 
@@ -1677,21 +1240,6 @@ WEB_TEMPLATE = """<!doctype html>
         } catch (e) {}
       }
 
-      function markCachedButton(idx) {
-        const btns = document.getElementById('numBtns');
-        if (btns && btns.children[idx]) {
-          btns.children[idx].classList.add('cached');
-        }
-      }
-
-      async function highlightCachedButtons() {
-        for (let i = 0; i < SLIDES.length; i++) {
-          const key = DECK_MSG_ID + ':' + SLIDES[i].image;
-          const b = await getFromPhoneDB(key);
-          if (b) markCachedButton(i);
-        }
-      }
-
       function imgUrl(fname) {
         return '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
       }
@@ -1703,7 +1251,6 @@ WEB_TEMPLATE = """<!doctype html>
 
         const cached = await getFromPhoneDB(cacheKey);
         if (cached) {
-          markCachedButton(idx);
           if (updateBadge) {
             document.getElementById('cacheStatus').textContent = '⚡ Telefon xotirasidan ochildi (0 KB trafik)';
           }
@@ -1725,9 +1272,8 @@ WEB_TEMPLATE = """<!doctype html>
             if (!resp.ok) return null;
             const blob = await resp.blob();
             await putToPhoneDB(cacheKey, blob);
-            markCachedButton(idx);
             if (updateBadge) {
-              document.getElementById('cacheStatus').textContent = '📥 Yuklandi va telefon xotirasiga saqlandi';
+              document.getElementById('cacheStatus').textContent = '📥 Yuklandi va telefon keshiga saqlandi';
             }
             return blob;
           } catch (e) {
@@ -1740,7 +1286,7 @@ WEB_TEMPLATE = """<!doctype html>
         return inflight[cacheKey];
       }
 
-      // ===== 2. DOIMIY KO'RINIB TURADIGAN WATERMARK TO'RI =====
+      // ===== 2. DOIMIY KO'RINIB TURADIGAN, KATTAROQ VA TINIQ WATERMARK TO'RI =====
       let currentBmp = null;
 
       function renderCanvasFrame() {
@@ -1762,6 +1308,7 @@ WEB_TEMPLATE = """<!doctype html>
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
+        // Tiniq va o'qishga zarar bermaydigan shaffoflik (28% qizil + yengil oq kontur)
         ctx.fillStyle = 'rgba(220, 38, 38, 0.28)';
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
         ctx.lineWidth = Math.max(2, Math.round(fontSize / 14));
@@ -1795,7 +1342,6 @@ WEB_TEMPLATE = """<!doctype html>
         renderCanvasFrame();
       }
 
-      // ===== 3. TANLANGAN SAHIFA HAMDA -1, +1, +2 SAHIFALARNI OCHISH =====
       async function goPage(idx) {
         if (idx < 0 || idx >= SLIDES.length) return;
         curIdx = idx;
@@ -1821,43 +1367,25 @@ WEB_TEMPLATE = """<!doctype html>
         }
         loader.style.display = 'none';
 
-        // Tanlangan sahifaning +1, +2 va -1 sahifalarini fonda tezkor yuklab qo'yish
         fetchSlideBlob(curIdx + 1, false);
         fetchSlideBlob(curIdx + 2, false);
         fetchSlideBlob(curIdx - 1, false);
       }
 
-      // ===== 4. HAMMA SAHIFALARNI YETKAZIB BERISH (YUKLAB OLISH) =====
       async function prefetchAllToPhone() {
         const btn = document.getElementById('prefetchAllBtn');
         btn.disabled = true;
-        let loaded = 0;
-        let failed = false;
-
-        // Serverni qulatmaslik uchun 2 tadan parallel yuklash
-        let nextIndex = 0;
-        async function worker() {
-          while (nextIndex < SLIDES.length && !failed) {
-            const i = nextIndex++;
-            const ok = await fetchSlideBlob(i, false);
-            if (!ok) {
-              failed = true;
-              return;
-            }
-            loaded++;
-            btn.textContent = '📥 Yuklanmoqda: ' + loaded + ' / ' + SLIDES.length;
+        for (let i = 0; i < SLIDES.length; i++) {
+          btn.textContent = '📥 Yuklanmoqda: ' + (i + 1) + '/' + SLIDES.length;
+          const ok = await fetchSlideBlob(i, false);
+          if (!ok) {
+            btn.textContent = '⚠️ Limitga yetildi (' + i + '/' + SLIDES.length + ')';
+            btn.disabled = false;
+            return;
           }
         }
-
-        await Promise.all([worker(), worker()]);
-
-        if (failed) {
-          btn.textContent = '⚠️ To\'xtatildi (' + loaded + '/' + SLIDES.length + ')';
-          btn.disabled = false;
-        } else {
-          btn.textContent = '✅ Barchasi keshda (' + SLIDES.length + ' bet)';
-          document.getElementById('cacheStatus').textContent = '✅ Barcha ' + SLIDES.length + ' sahifa telefon xotirasida tayyor';
-        }
+        btn.textContent = '✅ Telefon keshida (' + SLIDES.length + ' bet)';
+        document.getElementById('cacheStatus').textContent = '✅ Barcha sahifalar telefon xotirasida tayyor';
       }
 
       let touchStartX = 0;
@@ -1882,92 +1410,11 @@ WEB_TEMPLATE = """<!doctype html>
         if (e.key === 'ArrowLeft') goPage(curIdx - 1);
       });
 
-      highlightCachedButtons();
       goPage(curIdx);
     </script>
   {% endif %}
 </div>
 <script>
-  const PAGE_TOKEN = {{ token | default('') | tojson }};
-
-  function showToastNotice(msg) {
-    let el = document.getElementById('adminToastNotice');
-    if (!el) {
-      el = document.createElement('div');
-      el.id = 'adminToastNotice';
-      el.style.cssText = 'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#0f172a;border:1px solid #38bdf8;color:#f8fafc;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;z-index:9999;max-width:92vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,0.45);';
-      document.body.appendChild(el);
-    }
-    el.textContent = msg;
-    el.style.display = 'block';
-    clearTimeout(el._timer);
-    el._timer = setTimeout(() => { el.style.display = 'none'; }, 4000);
-  }
-
-  async function executeAdminDelete(btn) {
-    const msgId = Number(btn.getAttribute('data-mid') || 0);
-    const redirectHome = btn.getAttribute('data-redirect') === '1';
-    const defaultLabel = "🗑 Dars va kanal faylini o'chirish";
-
-    btn.disabled = true;
-    btn.textContent = "⏳ O'chirilmoqda...";
-
-    try {
-      const url = '/api/admin/delete_lesson?t=' + encodeURIComponent(PAGE_TOKEN) + '&msg_id=' + encodeURIComponent(msgId);
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ t: PAGE_TOKEN, msg_id: msgId })
-      });
-      const res = await resp.json();
-      if (res.ok) {
-        showToastNotice('✅ ' + (res.note || "O'chirildi"));
-        if (redirectHome) {
-          setTimeout(() => {
-            window.location.href = '/?t=' + encodeURIComponent(PAGE_TOKEN);
-          }, 400);
-        } else {
-          const row = document.getElementById('lesson-row-' + msgId);
-          if (row) row.remove();
-        }
-      } else {
-        showToastNotice('❌ Xatolik: ' + (res.error || "O'chirib bo'lmadi"));
-        btn.disabled = false;
-        btn.removeAttribute('data-armed');
-        btn.style.background = '';
-        btn.textContent = defaultLabel;
-      }
-    } catch (e) {
-      showToastNotice('❌ Server bilan aloqa uzildi');
-      btn.disabled = false;
-      btn.removeAttribute('data-armed');
-      btn.style.background = '';
-      btn.textContent = defaultLabel;
-    }
-  }
-
-  document.addEventListener('click', function (ev) {
-    const btn = ev.target.closest('.js-del-lesson');
-    if (!btn) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-
-    if (btn.getAttribute('data-armed') === '1') {
-      clearTimeout(btn._armTimer);
-      executeAdminDelete(btn);
-    } else {
-      btn.setAttribute('data-armed', '1');
-      btn.style.background = '#991b1b';
-      btn.textContent = "⚠️ Tasdiqlash: Ha, o'chirilsin!";
-      clearTimeout(btn._armTimer);
-      btn._armTimer = setTimeout(() => {
-        btn.removeAttribute('data-armed');
-        btn.style.background = '';
-        btn.textContent = "🗑 Dars va kanal faylini o'chirish";
-      }, 5000);
-    }
-  });
-
   function closeMiniApp() {
     const tg = window.Telegram && window.Telegram.WebApp;
     if (tg && typeof tg.close === 'function') {
@@ -2043,26 +1490,6 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     st = load_state()
     u = st["users"].get(str(tg_id))
     if u is None:
-        if tg_id == ADMIN_ID:
-            u = {
-                "uid": 1000,
-                "tg_id": ADMIN_ID,
-                "name": "Admin",
-                "username": "",
-                "phone": "",
-                "accepted_terms": True,
-                "unlocked_decks": [],
-                "quota": 999999,
-                "blocked": False,
-                "promo_fails": 0,
-                "promo_locked": False,
-                "views": 0,
-                "last_active": int(time.time()),
-                "joined_at": int(time.time())
-            }
-            st["users"][str(ADMIN_ID)] = u
-            save_state(st, sync_cloud=False)
-            return u, ""
         prompt_phone_on_tg(tg_id, "Siz hali ro'yxatdan o'tmagansiz.")
         return None, "Foydalanuvchi topilmadi. Botda /start bosib telefon raqamingizni ulashing."
 
@@ -2089,34 +1516,9 @@ def web_home():
 
     u, err = authorize_web_user(token, tg_hint_int)
     if u is None:
-        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err, token=token), 403
+        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err), 403
     decks = load_decks()
-    is_adm = (int(u["tg_id"]) == ADMIN_ID)
-    return render_template_string(WEB_TEMPLATE, mode="home", decks=decks, token=token, is_admin=is_adm)
-
-
-@app.route("/api/admin/delete_lesson", methods=["POST", "GET"])
-def api_admin_delete_lesson():
-    body = request.get_json(silent=True) or {}
-    token = str(body.get("t") or request.args.get("t") or "")
-    u, err = authorize_web_user(token)
-    if u is None or int(u.get("tg_id", 0)) != ADMIN_ID:
-        return jsonify({"ok": False, "error": "Faqat admin o'chira oladi"}), 403
-
-    raw_mid = body.get("msg_id") if body.get("msg_id") is not None else request.args.get("msg_id", 0)
-    try:
-        msg_id = int(raw_mid)
-    except (ValueError, TypeError):
-        msg_id = 0
-
-    if msg_id <= 0:
-        return jsonify({"ok": False, "error": "Noto'g'ri dars ID"}), 400
-
-    ok, title, note = delete_lesson_and_channel_file(msg_id)
-    if not ok:
-        return jsonify({"ok": False, "error": note}), 500
-
-    return jsonify({"ok": True, "title": title, "note": note})
+    return render_template_string(WEB_TEMPLATE, mode="home", decks=decks, token=token)
 
 
 @app.route("/health")
@@ -2127,10 +1529,7 @@ def web_health():
         "status": "ok",
         "decks": len(load_decks()),
         "ram_cached_slides": ram_imgs,
-        "max_ram_images": MAX_RAM_IMAGES,
-        "daily_img_limit": DAILY_IMG_LIMIT,
-        "channel_id1": CHANNEL_ID1,
-        "channel_id2": CHANNEL_ID2
+        "daily_img_limit": DAILY_IMG_LIMIT
     })
 
 
@@ -2144,15 +1543,14 @@ def web_deck(msg_id: int):
 
     u, err = authorize_web_user(token, tg_hint_int)
     if u is None:
-        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err, token=token), 403
+        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err), 403
 
     deck = get_deck_by_msg_id(msg_id)
     if deck is None:
         return render_template_string(
             WEB_TEMPLATE,
             mode="denied",
-            reason="Bu dars kanaldan o'chirilgan yoki topilmadi.",
-            token=token
+            reason="Bu dars kanaldan o'chirilgan yoki topilmadi."
         ), 404
 
     tg_id = int(u["tg_id"])
@@ -2162,16 +1560,25 @@ def web_deck(msg_id: int):
             return render_template_string(
                 WEB_TEMPLATE,
                 mode="denied",
-                reason="🔴 Qizil tugma yoqilgan! Darslarni ko'rish uchun Telegram botda promo-kod kiriting.",
-                token=token
+                reason="🔴 Qizil tugma yoqilgan! Darslarni ko'rish uchun Telegram botda promo-kod kiriting."
             ), 403
         if int(msg_id) not in unlocked:
             return render_template_string(
                 WEB_TEMPLATE,
                 mode="denied",
-                reason="Bu dars hali ochilmagan. Telegram bot menyusidan darsni oching yoki promo-kod kiriting.",
-                token=token
+                reason="Bu dars hali ochilmagan. Telegram bot menyusidan darsni oching yoki promo-kod kiriting."
             ), 403
+
+    if not hydrate_deck_images_if_needed(msg_id):
+        return render_template_string(
+            WEB_TEMPLATE,
+            mode="denied",
+            reason="Bu dars kanaldan o'chirilgani sababli ro'yxatdan olib tashlandi."
+        ), 404
+
+    deck = get_deck_by_msg_id(msg_id)
+    if deck is None:
+        return redirect(url_for("web_home", t=token))
 
     slides = deck.get("slides", [])
     if not slides:
@@ -2182,9 +1589,6 @@ def web_deck(msg_id: int):
         page_idx = 0
     page_idx = max(0, min(page_idx, len(slides) - 1))
 
-    # Tanlangan sahifa va -1 / +2 qo'shni sahifalarni fonda tayyorlash
-    warm_neighbor_pages_async(msg_id, page_idx)
-
     return render_template_string(
         WEB_TEMPLATE,
         mode="deck",
@@ -2194,8 +1598,7 @@ def web_deck(msg_id: int):
         page_idx=page_idx,
         total=len(slides),
         user_uid=u.get("uid", 0),
-        token=token,
-        is_admin=(tg_id == ADMIN_ID)
+        token=token
     )
 
 
@@ -2217,12 +1620,8 @@ def web_img(filename: str):
             mid = int(request.args.get("mid", "0"))
         except ValueError:
             mid = 0
-        if mid <= 0:
-            m = re.match(r"^(?:d|p)_(\d+)_", filename)
-            if m:
-                mid = int(m.group(1))
-        if mid > 0:
-            raw = render_single_page_on_demand(mid, filename)
+        if mid > 0 and hydrate_deck_images_if_needed(mid):
+            raw = get_mem_image_lru(filename)
 
     if not raw:
         return "Not found", 404
@@ -2284,7 +1683,7 @@ def toggle_red_dot() -> bool:
     st = load_state()
     new_val = not bool(st.get("red_button_active", False))
     st["red_button_active"] = new_val
-    save_state(st, sync_cloud=True)
+    save_state(st)
     return new_val
 
 
@@ -2300,7 +1699,7 @@ def admin_reply_kb() -> ReplyKeyboardMarkup:
     kb.row(KeyboardButton("📊 Statistika"), KeyboardButton("🔥 Eng ko'p o'qilganlar"))
     kb.row(KeyboardButton("👥 Faollar"), KeyboardButton("🎫 Faol promokodlar"))
     kb.row(KeyboardButton("🔄 Reset statistika"), KeyboardButton(_red_dot_label()))
-    kb.row(KeyboardButton("🔍 ID tekshirish va bloklash"), KeyboardButton("💾 Baza backup"))
+    kb.row(KeyboardButton("🔍 ID tekshirish va bloklash"))
     return kb
 
 
@@ -2397,7 +1796,7 @@ def send_oferta_prompt(chat_id: int, u: dict):
         f"🆔 Sizning shaxsiy ID: `{u['uid']}`\n\n"
         f"Botdan foydalanishdan oldin quyidagi qoidalar bilan tanishib chiqing:\n\n"
         f"1️⃣ **Kunlik sahifa limiti:** Har bir foydalanuvchi 24 soat ichida ko'pi bilan **{DAILY_IMG_LIMIT} ta sahifa** yuklay oladi.\n"
-        f"2️⃣ **Tezkor ishlash va kesh:** O'qilgan sahifalar telefoningiz xotirasiga (120 tagacha) avtomatik saqlanadi — keyingi safar internet sarflamasdan **juda tez** ochiladi va kunlik limitdan olmaydi.\n"
+        f"2️⃣ **Tezkor ishlash va kesh:** O'qilgan sahifalar telefoningiz xotirasiga avtomatik saqlanadi — keyingi safar internet sarflamasdan **juda tez** ochiladi va kunlik limitdan olmaydi. Dars ichidagi *«📥 Telefon keshiga saqlash»* tugmasi ham tezlikni oshiradi.\n"
         f"3️⃣ **Shaxsiy ID Watermark va mualliflik himoyasi:** Har bir sahifa ustiga sizning shaxsiy raqamingiz (`ID:{u['uid']}`) tushirilgan. Sahifalarni rasmga (skrinshot) olib tarqatish yoki boshqalarga yuborish aniqlansa, akkauntingiz **umrbod bloklanadi**.\n\n"
         f"Davom etish uchun pastdagi tugmani bosing:"
     )
@@ -2414,10 +1813,12 @@ def ensure_registered(message) -> dict | None:
         )
         return None
 
+    # 1-qadam: Birinchi kirganda 1 marta Oferta / Ogohlantirish
     if not u.get("accepted_terms") and message.from_user.id != ADMIN_ID:
         send_oferta_prompt(message.chat.id, u)
         return None
 
+    # 2-qadam: Telefon raqamni ulashish
     if not u.get("phone") and message.from_user.id != ADMIN_ID:
         bot.send_message(
             message.chat.id,
@@ -2444,7 +1845,7 @@ def on_contact_shared(message):
         )
         return
 
-    get_or_create_user(message.from_user)
+    u = get_or_create_user(message.from_user)
     st = load_state()
     key = str(message.from_user.id)
     phone = contact.phone_number
@@ -2453,7 +1854,7 @@ def on_contact_shared(message):
     st["users"][key]["phone"] = phone
     st["users"][key]["accepted_terms"] = True
     st["users"][key]["last_active"] = int(time.time())
-    save_state(st, sync_cloud=True)
+    save_state(st)
 
     u = st["users"][key]
     kb = admin_reply_kb() if message.from_user.id == ADMIN_ID else user_reply_kb()
@@ -2562,31 +1963,12 @@ def cmd_sync_channel(message):
     if not is_admin(message):
         return
     removed = verify_channel_posts_alive()
-    sync_backup_to_channel2()
     decks = load_decks()
     bot.send_message(
         message.chat.id,
-        f"🔄 **Kanallar bilan sinxronlandi!**\n"
+        f"🔄 **Kanal bilan sinxronlandi!**\n"
         f"🗑 O'chirilgan darslar: **{removed} ta**\n"
-        f"📚 Faol darslar: **{len(decks)} ta**\n"
-        f"💾 2-kanal backup fayli yangilandi.",
-        parse_mode="Markdown"
-    )
-
-
-@bot.message_handler(func=lambda m: is_admin(m) and m.text == "💾 Baza backup")
-def admin_manual_backup(message):
-    if not CHANNEL_ID2:
-        bot.send_message(message.chat.id, "⚠️ `CHANNEL_ID2` sozlanmagan (Environment variables'ga qo'shing).", parse_mode="Markdown")
-        return
-    sync_backup_to_channel2()
-    st = load_state()
-    bot.send_message(
-        message.chat.id,
-        f"✅ **Baza va statistika 2-kanalga (`{CHANNEL_ID2}`) saqlandi!**\n"
-        f"👥 Obunachilar: **{len(st.get('users', {}))} ta**\n"
-        f"📚 Darslar: **{len(load_decks())} ta**\n"
-        f"👁 Ko'rishlar: **{st.get('total_views', 0)}**",
+        f"📚 Faol darslar: **{len(decks)} ta**",
         parse_mode="Markdown"
     )
 
@@ -2610,15 +1992,8 @@ def cmd_del_deck(message):
         return
 
     msg_id = int(decks[idx].get("msg_id", 0))
-    ok, title, note = delete_lesson_and_channel_file(msg_id)
-    if ok:
-        bot.send_message(
-            message.chat.id,
-            f"✅ **{esc_md(title)}** darsi o'chirildi ({esc_md(note)}).",
-            parse_mode="Markdown"
-        )
-    else:
-        bot.send_message(message.chat.id, f"❌ Xatolik: {esc_md(note)}", parse_mode="Markdown")
+    title = remove_deck_by_msg_id(msg_id)
+    bot.send_message(message.chat.id, f"✅ **{esc_md(title)}** darsi server ro'yxati va xotirasidan o'chirildi.", parse_mode="Markdown")
 
 
 def _promo_count_kb() -> InlineKeyboardMarkup:
@@ -2658,7 +2033,7 @@ def create_promo_code(custom_code: str = "", bonus: int = 10, max_uses: int = 1)
         "used_by": [],
         "created_at": int(time.time())
     }
-    save_state(st, sync_cloud=True)
+    save_state(st)
     return code
 
 
@@ -2714,7 +2089,7 @@ def admin_stats(message):
         f"🎟 Promo olganlar: **{promo_users}**\n"
         f"⛔ Bloklanganlar: **{blocked_users}** (Promo blok: **{promo_locked_users}**)\n"
         f"📚 Kanaldagi faol darslar: **{len(decks)}**\n"
-        f"🧠 Server RAM kesh (+180 -1): **{ram_imgs} / {MAX_RAM_IMAGES} bet**\n"
+        f"🧠 Server RAM kesh: **{ram_imgs} / {MAX_RAM_IMAGES} bet**\n"
         f"🛡 Kunlik sahifa limiti: **{DAILY_IMG_LIMIT} ta/kun**\n"
         f"👁 Jami dars ochishlar soni: **{total_views}**\n"
         f"🎫 Ishlatilmagan promo-kodlar: **{active_promos}**",
@@ -2872,30 +2247,6 @@ def send_admin_user_inspection(chat_id: int, uid: int):
     bot.send_message(chat_id, text, reply_markup=_user_inspection_kb(u), parse_mode="Markdown")
 
 
-@bot.message_handler(content_types=["document"])
-def on_private_document(message):
-    if not is_admin(message) or not message.document:
-        return
-    fname = (message.document.file_name or "").lower()
-    if not fname.endswith(".json"):
-        return
-    try:
-        f_info = bot.get_file(message.document.file_id)
-        raw = bot.download_file(f_info.file_path)
-        ok, info = apply_backup_payload(raw)
-        if ok:
-            sync_backup_to_channel2()
-            bot.send_message(
-                message.chat.id,
-                f"✅ **JSON baza faylidan ma'lumotlar tiklandi va 2-kanalga sinxronlandi!**\n{esc_md(info)}",
-                parse_mode="Markdown"
-            )
-        else:
-            bot.send_message(message.chat.id, f"❌ {esc_md(info)}")
-    except Exception as e:
-        bot.send_message(message.chat.id, f"❌ Faylni o'qishda xatolik: {e}")
-
-
 @bot.message_handler(content_types=["photo"])
 def on_private_photo(message):
     if not is_admin(message):
@@ -2976,7 +2327,7 @@ def on_private_text(message):
                 u_db["promo_fails"] = fails
                 if fails >= PROMO_MAX_ATTEMPTS:
                     u_db["promo_locked"] = True
-                    save_state(st, sync_cloud=True)
+                    save_state(st)
                     user_steps.pop(uid_tg, None)
                     bot.send_message(
                         message.chat.id,
@@ -2995,7 +2346,7 @@ def on_private_text(message):
                         except Exception:
                             pass
                     return
-                save_state(st, sync_cloud=False)
+                save_state(st)
                 remain_tries = PROMO_MAX_ATTEMPTS - fails
                 bot.send_message(
                     message.chat.id,
@@ -3024,7 +2375,7 @@ def on_private_text(message):
         promo["used_by"] = used_by
         u_db["quota"] = int(u_db.get("quota", 2)) + bonus
         u_db["promo_fails"] = 0
-        save_state(st, sync_cloud=True)
+        save_state(st)
 
         bot.send_message(
             message.chat.id,
@@ -3084,11 +2435,13 @@ def on_private_text(message):
                     parse_mode="Markdown"
                 )
                 return
+            # Holatni saqlab qolamiz: admin 1002 dan keyin darhol 1003, 1005 ni ham yozishi mumkin
             user_steps[ADMIN_ID] = {"step": "admin_inspect_id"}
             for target_uid in uids:
                 send_admin_user_inspection(message.chat.id, target_uid)
             return
 
+    # Admin tugmani qayta bosmasdan ham to'g'ridan-to'g'ri 1002 / 1003 / 1005 yozsa ham tekshirish
     if is_admin(message) and state_info is None:
         if re.fullmatch(r"[\s,;:#idID\-]*\d{4,9}(?:[\s,;:#idID\-]+\d{4,9})*[\s,;]*", txt):
             uids = _extract_unique_uids(txt)
@@ -3117,7 +2470,7 @@ def on_callback(call):
         if key in st["users"]:
             st["users"][key]["accepted_terms"] = True
             st["users"][key]["last_active"] = int(time.time())
-            save_state(st, sync_cloud=True)
+            save_state(st)
             u = st["users"][key]
 
         bot.answer_callback_query(call.id, "✅ Shartlar qabul qilindi!")
@@ -3267,10 +2620,7 @@ def on_callback(call):
         u_db["last_active"] = int(time.time())
         st["deck_views"][str(msg_id)] = int(st["deck_views"].get(str(msg_id), 0)) + 1
         st["total_views"] = int(st.get("total_views", 0)) + 1
-        save_state(st, sync_cloud=True)
-
-        # Birinchi sahifani fonda oldindan tayyorlab qo'yish
-        warm_neighbor_pages_async(msg_id, 0)
+        save_state(st)
 
         bot.answer_callback_query(call.id, "✅ Dars ochildi!")
         try:
@@ -3370,7 +2720,7 @@ def on_callback(call):
                 kept_promos[code] = p
             st["promos"] = kept_promos
 
-            save_state(st, sync_cloud=True)
+            save_state(st)
             bot.answer_callback_query(call.id, "✅ Tozalash yakunlandi!")
             bot.edit_message_text(
                 f"🔄 **Reset va tozalash muvaffaqiyatli yakunlandi!**\n\n"
@@ -3403,7 +2753,7 @@ def on_callback(call):
                     return
                 st = load_state()
                 st["users"][key]["blocked"] = True
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"⛔ ID:{uid} bloklandi!", show_alert=True)
                 bot.edit_message_text(
@@ -3426,7 +2776,7 @@ def on_callback(call):
                 st["users"][key]["blocked"] = False
                 st["users"][key]["promo_locked"] = False
                 st["users"][key]["promo_fails"] = 0
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"✅ ID:{uid} blokdan chiqarildi!", show_alert=True)
                 bot.edit_message_text(
@@ -3448,7 +2798,7 @@ def on_callback(call):
                 st = load_state()
                 st["users"][key]["promo_locked"] = False
                 st["users"][key]["promo_fails"] = 0
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"🔓 ID:{uid} promo bloki ochildi!", show_alert=True)
                 bot.edit_message_text(
@@ -3512,7 +2862,7 @@ def on_callback(call):
                     return
                 st = load_state()
                 removed = st["users"].pop(key, None)
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 bot.answer_callback_query(call.id, f"🗑 ID:{uid} bazadan o'chirildi!", show_alert=True)
                 bot.edit_message_text(
                     f"🗑 **Foydalanuvchi bazadan o'chirildi!**\n"
@@ -3528,7 +2878,7 @@ def on_callback(call):
     bot.answer_callback_query(call.id)
 
 
-# ==================== SILENT CHANNEL AUTO-UPLOAD & CHANNEL_ID2 RESTORE ====================
+# ==================== SILENT CHANNEL AUTO-UPLOAD ====================
 
 def build_channel_upload_table() -> str:
     decks = load_decks()
@@ -3593,83 +2943,58 @@ def handle_channel_material_bg(message):
 
             file_info = bot.get_file(doc_obj.file_id)
             raw_bytes = bot.download_file(file_info.file_path)
-            safe_fname = re.sub(r"[^A-Za-z0-9._\-]", "_", fname)
-            local_doc = os.path.join(TMP_DIR, f"doc_{message.message_id}_{safe_fname}")
+            local_doc = os.path.join(TMP_DIR, f"{message.message_id}_{fname}")
             with open(local_doc, "wb") as f:
                 f.write(raw_bytes)
 
-            inside_title = extract_topic_from_doc(local_doc, ext)
-            fallback_topic = file_title or inside_title or "Yangi dars"
-            topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
+            try:
+                inside_title = extract_topic_from_doc(local_doc, ext)
+                fallback_topic = file_title or inside_title or "Yangi dars"
+                topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
 
-            # Faqat sahifa metama'lumotlarini saqlaymiz (butun fayl RAMga yuklanmaydi!)
-            pages = build_slides_metadata_only(local_doc, ext, message.message_id, topic_title, fname)
-            if ext in (".pptx", ".docx", ".xlsx"):
+                prefix = f"d_{message.message_id}"
+                if ext == ".pdf":
+                    pages = process_pdf(local_doc, prefix, topic_title)
+                elif ext == ".pptx":
+                    pages = process_pptx(local_doc, prefix, topic_title)
+                elif ext == ".docx":
+                    pages = process_docx(local_doc, prefix, topic_title)
+                elif ext == ".xlsx":
+                    pages = process_xlsx(local_doc, prefix, topic_title)
+                else:
+                    out = render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {ext}", f"{prefix}_info")
+                    pages = [{"title": fname, "image": out}]
+
+                add_slides_to_topic(
+                    topic_title, pages, msg_id=message.message_id,
+                    file_name=fname, doc_type=doc_type, raw_caption=raw_caption,
+                    file_id=doc_obj.file_id, media_type="document"
+                )
+                notify_admin_channel_table(topic_title, len(pages))
+            finally:
                 try:
-                    os.remove(local_doc)
+                    if os.path.exists(local_doc):
+                        os.remove(local_doc)
                 except Exception:
                     pass
-            _trim_disk_doc_cache()
-
-            add_slides_to_topic(
-                topic_title, pages, msg_id=message.message_id,
-                file_name=fname, doc_type=doc_type, raw_caption=raw_caption,
-                file_id=doc_obj.file_id, media_type="document"
-            )
-            # 1-sahifani fonda oldindan tayyorlab qo'yamiz
-            warm_neighbor_pages_async(message.message_id, 0)
-            notify_admin_channel_table(topic_title, len(pages))
     except Exception as e:
         print(f"[Channel material error]: {e}")
 
 
-def handle_channel2_backup_restore(message):
-    try:
-        doc_obj = message.document
-        if not doc_obj or not (doc_obj.file_name or "").lower().endswith(".json"):
-            return
-        file_info = bot.get_file(doc_obj.file_id)
-        raw_bytes = bot.download_file(file_info.file_path)
-        ok, info = apply_backup_payload(raw_bytes, source_msg_id=int(message.message_id))
-        if ok:
-            try:
-                bot.pin_chat_message(chat_id=CHANNEL_ID2, message_id=message.message_id, disable_notification=True)
-            except Exception:
-                pass
-            if ADMIN_ID:
-                try:
-                    bot.send_message(
-                        ADMIN_ID,
-                        f"✅ **2-kanaldan (`CHANNEL_ID2`) JSON baza o'qildi va tiklandi!**\n{esc_md(info)}",
-                        parse_mode="Markdown"
-                    )
-                except Exception:
-                    pass
-    except Exception as e:
-        print(f"[CHANNEL_ID2 restore error]: {e}")
-
-
 @bot.channel_post_handler(content_types=["photo", "document"])
 def on_channel_material(message):
-    if message.chat.id == CHANNEL_ID1:
-        threading.Thread(target=handle_channel_material_bg, args=(message,), daemon=True).start()
-    elif CHANNEL_ID2 and message.chat.id == CHANNEL_ID2 and message.document:
-        threading.Thread(target=handle_channel2_backup_restore, args=(message,), daemon=True).start()
-
-
-def startup_background_tasks():
-    restore_backup_from_channel2_on_startup()
-    verify_channel_posts_alive()
+    if message.chat.id != CHANNEL_ID:
+        return
+    threading.Thread(target=handle_channel_material_bg, args=(message,), daemon=True).start()
 
 
 if __name__ == "__main__":
     load_state()
     load_decks_meta()
-    # Render 502 bermasligi uchun veb-server birinchi bo'lib darhol ko'tariladi
+    verify_channel_posts_alive()
+    threading.Thread(target=channel_sync_loop, daemon=True).start()
     t = threading.Thread(target=run_web, daemon=True)
     t.start()
-    threading.Thread(target=startup_background_tasks, daemon=True).start()
-    threading.Thread(target=channel_sync_loop, daemon=True).start()
     print(f"Web sahifa ishga tushdi: http://127.0.0.1:{WEB_PORT} (Public/LAN: {base_web_url()})")
-    print(f"Bot ishga tushdi (CHANNEL_ID1={CHANNEL_ID1}, CHANNEL_ID2={CHANNEL_ID2})...")
+    print("Bot ishga tushdi (CHANNEL_ID sinxronlangan rejim)...")
     bot.infinity_polling(allowed_updates=["message", "callback_query", "channel_post"])
