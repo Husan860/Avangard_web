@@ -160,6 +160,7 @@ def default_state() -> dict:
         "next_uid": 1001,
         "red_button_active": False,
         "backup_msg_id": 0,
+        "deleted_msg_ids": [],
         "users": {},
         "promos": {},
         "deck_views": {},
@@ -336,10 +337,17 @@ def apply_backup_payload(raw_bytes: bytes, source_msg_id: int = 0) -> tuple[bool
             int(cur_st.get("next_uid", 1001)),
             max_uid_from_users + 1
         )
+        merged_deleted = sorted(set(
+            [int(x) for x in (incoming_state.get("deleted_msg_ids") or [])] +
+            [int(x) for x in (cur_st.get("deleted_msg_ids") or [])]
+        ))
+        deleted_set = set(merged_deleted)
+
         merged["red_button_active"] = bool(incoming_state.get("red_button_active", cur_st.get("red_button_active", False)))
+        merged["deleted_msg_ids"] = merged_deleted
         merged["users"] = merged_users
         merged["promos"] = merged_promos
-        merged["deck_views"] = merged_deck_views
+        merged["deck_views"] = {k: v for k, v in merged_deck_views.items() if int(k) not in deleted_set}
         merged["total_views"] = max(int(incoming_state.get("total_views", 0)), int(cur_st.get("total_views", 0)))
 
         if source_msg_id > 0:
@@ -351,11 +359,16 @@ def apply_backup_payload(raw_bytes: bytes, source_msg_id: int = 0) -> tuple[bool
 
     if incoming_decks is not None:
         with mem_lock:
+            # O'chirilgan darslar ro'yxatidagilarni joriy ro'yxatdan ham tozalash
+            for i in range(len(MEM_DECKS) - 1, -1, -1):
+                if int(MEM_DECKS[i].get("msg_id", 0)) in deleted_set:
+                    _drop_deck_images_unlocked(MEM_DECKS.pop(i))
+
             existing_by_mid = {int(d.get("msg_id", 0)): d for d in MEM_DECKS}
             for item in incoming_decks:
                 if isinstance(item, dict) and int(item.get("msg_id", 0)) > 0:
                     mid = int(item["msg_id"])
-                    if mid not in existing_by_mid:
+                    if mid not in deleted_set and mid not in existing_by_mid:
                         MEM_DECKS.append(item)
             save_decks_meta_unlocked()
 
@@ -591,9 +604,15 @@ def _drop_deck_images_unlocked(deck: dict):
             MEM_IMAGES.pop(img_key, None)
 
 
-def _cleanup_user_unlocked_msg_id(msg_id: int):
+def _cleanup_user_unlocked_msg_id(msg_id: int, mark_deleted: bool = False):
     st = load_state()
     changed = False
+    if mark_deleted and int(msg_id) > 0:
+        del_list = [int(x) for x in st.get("deleted_msg_ids", [])]
+        if int(msg_id) not in del_list:
+            del_list.append(int(msg_id))
+            st["deleted_msg_ids"] = sorted(del_list)
+            changed = True
     for u in st.get("users", {}).values():
         ul = u.get("unlocked_decks", [])
         if msg_id in ul:
@@ -606,7 +625,7 @@ def _cleanup_user_unlocked_msg_id(msg_id: int):
         save_state(st, sync_cloud=True)
 
 
-def remove_deck_by_msg_id(msg_id: int) -> str:
+def remove_deck_by_msg_id(msg_id: int, mark_deleted: bool = True) -> str:
     removed_title = ""
     with mem_lock:
         for i, d in enumerate(MEM_DECKS):
@@ -616,8 +635,8 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
                 removed_title = removed.get("title", "")
                 save_decks_meta_unlocked()
                 break
-    if removed_title:
-        _cleanup_user_unlocked_msg_id(int(msg_id))
+    if removed_title or mark_deleted:
+        _cleanup_user_unlocked_msg_id(int(msg_id), mark_deleted=mark_deleted)
         schedule_channel2_sync()
     return removed_title
 
@@ -625,28 +644,29 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
 def delete_lesson_and_channel_file(msg_id: int) -> tuple[bool, str, str]:
     """
     Web admin oynasidan yoki buyruqdan o'chirilganda:
-    1) CHANNEL_ID1 dagi dars faylini (xabarini) o'chiradi;
-    2) Server xotirasi va ro'yxatidan o'chiradi;
-    3) CHANNEL_ID2 dagi backup faylni yangilaydi.
+    1) CHANNEL_ID1 dagi dars faylini o'chirishga urinadi (48 soat o'tgan bo'lsa ham xato qaytarmaydi);
+    2) Server xotirasi va ro'yxatidan o'chiradi hamda deleted_msg_ids ga qo'shadi (kanaldan qayta o'qilmaydi);
+    3) CHANNEL_ID2 dagi avangard_backup.json faylini darhol yangilab, darsni 2-kanal bazasidan ham o'chiradi.
     """
     deck = get_deck_by_msg_id(msg_id)
     title = deck.get("title", f"Dars #{msg_id}") if deck else f"Dars #{msg_id}"
-    channel_note = ""
+    channel_note = "Veb va 2-kanal bazasidan o'chirildi"
 
     if CHANNEL_ID1 and int(msg_id) > 0:
         try:
             bot.delete_message(chat_id=CHANNEL_ID1, message_id=int(msg_id))
-            channel_note = "CHANNEL_ID1 dagi fayl ham o'chirildi"
+            channel_note = "1-kanal, veb va 2-kanal bazasidan butunlay o'chirildi"
         except Exception as e:
             err_txt = str(e).lower()
             if "message to delete not found" in err_txt or "message_id_invalid" in err_txt:
-                channel_note = "Kanalda avval o'chirilgan ekan"
+                channel_note = "Kanalda avval o'chirilgan ekan, bazadan tozalandi"
             else:
-                return False, title, f"Kanaldan fayl o'chmadi (bot kanalda admin ekanini tekshiring): {e}"
+                channel_note = "Veb va 2-kanal bazasidan o'chirildi (1-kanalda 48 soat o'tgani sababli qoldi, lekin qayta o'qilmaydi)"
 
-    removed_title = remove_deck_by_msg_id(int(msg_id))
+    removed_title = remove_deck_by_msg_id(int(msg_id), mark_deleted=True)
+    sync_backup_to_channel2()
     final_title = removed_title or title
-    return True, final_title, channel_note or "Ro'yxatdan o'chirildi"
+    return True, final_title, channel_note
 
 
 def check_channel_post_exists(msg_id: int):
@@ -695,6 +715,10 @@ def hydrate_deck_images_if_needed(msg_id: int) -> bool:
     RAM keshda slaydlar bo'lmasa, ADMIN_ID ga nusxa yubormasdan saqlangan file_id
     orqali to'g'ridan-to'g'ri yuklab sahifalarni tayyorlaydi.
     """
+    if int(msg_id) in set(int(x) for x in load_state().get("deleted_msg_ids", [])):
+        remove_deck_by_msg_id(msg_id, mark_deleted=True)
+        return False
+
     deck = get_deck_by_msg_id(msg_id)
     if deck is None:
         return False
@@ -1097,8 +1121,20 @@ def add_slides_to_topic(
                 _cleanup_user_unlocked_msg_id(old_msg_id)
 
         save_decks_meta_unlocked()
-        schedule_channel2_sync()
-        return len(target["slides"])
+
+    if int(msg_id) > 0:
+        st = load_state()
+        del_list = [int(x) for x in st.get("deleted_msg_ids", [])]
+        if int(msg_id) in del_list:
+            st["deleted_msg_ids"] = [x for x in del_list if x != int(msg_id)]
+            save_state(st, sync_cloud=False)
+
+    schedule_channel2_sync()
+    with mem_lock:
+        for d in MEM_DECKS:
+            if int(d.get("msg_id", 0)) == int(msg_id):
+                return len(d.get("slides", []))
+    return len(new_pages)
 
 
 def process_pdf(file_path: str, prefix: str, topic_title: str) -> list:
@@ -1706,8 +1742,20 @@ WEB_TEMPLATE = """<!doctype html>
 <script>
   const PAGE_TOKEN = {{ token | default('') | tojson }};
 
+  function askNativeConfirm(msg) {
+    return new Promise((resolve) => {
+      const tg = window.Telegram && window.Telegram.WebApp;
+      if (tg && typeof tg.showConfirm === 'function') {
+        tg.showConfirm(msg, (ok) => resolve(Boolean(ok)));
+      } else {
+        resolve(window.confirm(msg));
+      }
+    });
+  }
+
   async function adminDeleteLesson(msgId, title, btn, redirectHome) {
-    if (!confirm('"' + title + '" darsini ham vebdan, ham kanaldagi fayl bilan birga butunlay o\'chirmoqchimisiz?')) {
+    const confirmed = await askNativeConfirm('"' + title + '" darsini vebdan va 2-kanal bazasidan butunlay o\'chirmoqchimisiz?');
+    if (!confirmed) {
       return;
     }
     const oldText = btn.innerHTML;
