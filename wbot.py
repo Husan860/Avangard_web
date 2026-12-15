@@ -1426,7 +1426,7 @@ WEB_TEMPLATE = """<!doctype html>
               <div class="lesson-meta">Sahifalar soni: {{ count }} ta</div>
               {% if is_admin %}
                 <div class="admin-del-row">
-                  <button type="button" class="web-btn danger" onclick="adminDeleteLesson({{ d.msg_id }}, {{ d.title | tojson }}, this, false)">
+                  <button type="button" class="web-btn danger js-del-lesson" data-mid="{{ d.msg_id }}" data-redirect="0">
                     🗑 Dars va kanal faylini o'chirish
                   </button>
                 </div>
@@ -1481,7 +1481,7 @@ WEB_TEMPLATE = """<!doctype html>
       {% if is_admin %}
         <div class="admin-deck-footer">
           <span style="color:#94a3b8; font-size:13px;">👑 Admin boshqaruvi (kanaldan ham o'chadi):</span>
-          <button type="button" class="web-btn danger" onclick="adminDeleteLesson({{ deck.msg_id }}, {{ deck.title | tojson }}, this, true)">
+          <button type="button" class="web-btn danger js-del-lesson" data-mid="{{ deck.msg_id }}" data-redirect="1">
             🗑 Dars va kanal faylini o'chirish
           </button>
         </div>
@@ -1742,51 +1742,83 @@ WEB_TEMPLATE = """<!doctype html>
 <script>
   const PAGE_TOKEN = {{ token | default('') | tojson }};
 
-  function askNativeConfirm(msg) {
-    return new Promise((resolve) => {
-      const tg = window.Telegram && window.Telegram.WebApp;
-      if (tg && typeof tg.showConfirm === 'function') {
-        tg.showConfirm(msg, (ok) => resolve(Boolean(ok)));
-      } else {
-        resolve(window.confirm(msg));
-      }
-    });
+  function showToastNotice(msg) {
+    let el = document.getElementById('adminToastNotice');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'adminToastNotice';
+      el.style.cssText = 'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#0f172a;border:1px solid #38bdf8;color:#f8fafc;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;z-index:9999;max-width:92vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,0.45);';
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => { el.style.display = 'none'; }, 4000);
   }
 
-  async function adminDeleteLesson(msgId, title, btn, redirectHome) {
-    const confirmed = await askNativeConfirm('"' + title + '" darsini vebdan va 2-kanal bazasidan butunlay o\'chirmoqchimisiz?');
-    if (!confirmed) {
-      return;
-    }
-    const oldText = btn.innerHTML;
+  async function executeAdminDelete(btn) {
+    const msgId = Number(btn.getAttribute('data-mid') || 0);
+    const redirectHome = btn.getAttribute('data-redirect') === '1';
+    const defaultLabel = "🗑 Dars va kanal faylini o'chirish";
+
     btn.disabled = true;
-    btn.textContent = '⏳ O\'chirilmoqda...';
+    btn.textContent = "⏳ O'chirilmoqda...";
 
     try {
-      const resp = await fetch('/api/admin/delete_lesson', {
+      const url = '/api/admin/delete_lesson?t=' + encodeURIComponent(PAGE_TOKEN) + '&msg_id=' + encodeURIComponent(msgId);
+      const resp = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ t: PAGE_TOKEN, msg_id: msgId })
       });
       const res = await resp.json();
       if (res.ok) {
+        showToastNotice('✅ ' + (res.note || "O'chirildi"));
         if (redirectHome) {
-          window.location.href = '/?t=' + encodeURIComponent(PAGE_TOKEN);
+          setTimeout(() => {
+            window.location.href = '/?t=' + encodeURIComponent(PAGE_TOKEN);
+          }, 400);
         } else {
           const row = document.getElementById('lesson-row-' + msgId);
           if (row) row.remove();
         }
       } else {
-        alert('❌ Xatolik: ' + (res.error || 'O\'chirib bo\'lmadi'));
+        showToastNotice('❌ Xatolik: ' + (res.error || "O'chirib bo'lmadi"));
         btn.disabled = false;
-        btn.innerHTML = oldText;
+        btn.removeAttribute('data-armed');
+        btn.style.background = '';
+        btn.textContent = defaultLabel;
       }
     } catch (e) {
-      alert('❌ Server bilan aloqa uzildi.');
+      showToastNotice('❌ Server bilan aloqa uzildi');
       btn.disabled = false;
-      btn.innerHTML = oldText;
+      btn.removeAttribute('data-armed');
+      btn.style.background = '';
+      btn.textContent = defaultLabel;
     }
   }
+
+  document.addEventListener('click', function (ev) {
+    const btn = ev.target.closest('.js-del-lesson');
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    if (btn.getAttribute('data-armed') === '1') {
+      clearTimeout(btn._armTimer);
+      executeAdminDelete(btn);
+    } else {
+      btn.setAttribute('data-armed', '1');
+      btn.style.background = '#991b1b';
+      btn.textContent = "⚠️ Tasdiqlash: Ha, o'chirilsin!";
+      clearTimeout(btn._armTimer);
+      btn._armTimer = setTimeout(() => {
+        btn.removeAttribute('data-armed');
+        btn.style.background = '';
+        btn.textContent = "🗑 Dars va kanal faylini o'chirish";
+      }, 5000);
+    }
+  });
 
   function closeMiniApp() {
     const tg = window.Telegram && window.Telegram.WebApp;
@@ -1915,7 +1947,7 @@ def web_home():
     return render_template_string(WEB_TEMPLATE, mode="home", decks=decks, token=token, is_admin=is_adm)
 
 
-@app.route("/api/admin/delete_lesson", methods=["POST"])
+@app.route("/api/admin/delete_lesson", methods=["POST", "GET"])
 def api_admin_delete_lesson():
     body = request.get_json(silent=True) or {}
     token = str(body.get("t") or request.args.get("t") or "")
@@ -1923,8 +1955,9 @@ def api_admin_delete_lesson():
     if u is None or int(u.get("tg_id", 0)) != ADMIN_ID:
         return jsonify({"ok": False, "error": "Faqat admin o'chira oladi"}), 403
 
+    raw_mid = body.get("msg_id") if body.get("msg_id") is not None else request.args.get("msg_id", 0)
     try:
-        msg_id = int(body.get("msg_id", 0))
+        msg_id = int(raw_mid)
     except (ValueError, TypeError):
         msg_id = 0
 
