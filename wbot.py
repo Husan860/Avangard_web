@@ -160,6 +160,7 @@ def default_state() -> dict:
         "next_uid": 1001,
         "red_button_active": False,
         "backup_msg_id": 0,
+        "deleted_msg_ids": [],
         "users": {},
         "promos": {},
         "deck_views": {},
@@ -336,10 +337,17 @@ def apply_backup_payload(raw_bytes: bytes, source_msg_id: int = 0) -> tuple[bool
             int(cur_st.get("next_uid", 1001)),
             max_uid_from_users + 1
         )
+        merged_deleted = sorted(set(
+            [int(x) for x in (incoming_state.get("deleted_msg_ids") or [])] +
+            [int(x) for x in (cur_st.get("deleted_msg_ids") or [])]
+        ))
+        deleted_set = set(merged_deleted)
+
         merged["red_button_active"] = bool(incoming_state.get("red_button_active", cur_st.get("red_button_active", False)))
+        merged["deleted_msg_ids"] = merged_deleted
         merged["users"] = merged_users
         merged["promos"] = merged_promos
-        merged["deck_views"] = merged_deck_views
+        merged["deck_views"] = {k: v for k, v in merged_deck_views.items() if int(k) not in deleted_set}
         merged["total_views"] = max(int(incoming_state.get("total_views", 0)), int(cur_st.get("total_views", 0)))
 
         if source_msg_id > 0:
@@ -351,11 +359,16 @@ def apply_backup_payload(raw_bytes: bytes, source_msg_id: int = 0) -> tuple[bool
 
     if incoming_decks is not None:
         with mem_lock:
+            # O'chirilgan darslar ro'yxatidagilarni joriy ro'yxatdan ham tozalash
+            for i in range(len(MEM_DECKS) - 1, -1, -1):
+                if int(MEM_DECKS[i].get("msg_id", 0)) in deleted_set:
+                    _drop_deck_images_unlocked(MEM_DECKS.pop(i))
+
             existing_by_mid = {int(d.get("msg_id", 0)): d for d in MEM_DECKS}
             for item in incoming_decks:
                 if isinstance(item, dict) and int(item.get("msg_id", 0)) > 0:
                     mid = int(item["msg_id"])
-                    if mid not in existing_by_mid:
+                    if mid not in deleted_set and mid not in existing_by_mid:
                         MEM_DECKS.append(item)
             save_decks_meta_unlocked()
 
@@ -559,13 +572,13 @@ def get_deck_by_msg_id(msg_id: int):
 def put_mem_image(img: Image.Image, key_base: str) -> str:
     if img.mode not in ("RGB", "RGBA"):
         img = img.convert("RGB")
-    max_w = 1280
+    max_w = 1360
     if img.width > max_w:
         ratio = max_w / float(img.width)
         new_h = max(1, int(img.height * ratio))
-        img = img.resize((max_w, new_h), Image.Resampling.BILINEAR)
+        img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, "WEBP", quality=78, method=1)
+    img.save(buf, "WEBP", quality=82, method=4)
     key = f"{key_base}.webp"
     with mem_lock:
         if key in MEM_IMAGES:
@@ -591,9 +604,15 @@ def _drop_deck_images_unlocked(deck: dict):
             MEM_IMAGES.pop(img_key, None)
 
 
-def _cleanup_user_unlocked_msg_id(msg_id: int):
+def _cleanup_user_unlocked_msg_id(msg_id: int, mark_deleted: bool = False):
     st = load_state()
     changed = False
+    if mark_deleted and int(msg_id) > 0:
+        del_list = [int(x) for x in st.get("deleted_msg_ids", [])]
+        if int(msg_id) not in del_list:
+            del_list.append(int(msg_id))
+            st["deleted_msg_ids"] = sorted(del_list)
+            changed = True
     for u in st.get("users", {}).values():
         ul = u.get("unlocked_decks", [])
         if msg_id in ul:
@@ -606,7 +625,7 @@ def _cleanup_user_unlocked_msg_id(msg_id: int):
         save_state(st, sync_cloud=True)
 
 
-def remove_deck_by_msg_id(msg_id: int) -> str:
+def remove_deck_by_msg_id(msg_id: int, mark_deleted: bool = True) -> str:
     removed_title = ""
     with mem_lock:
         for i, d in enumerate(MEM_DECKS):
@@ -616,8 +635,8 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
                 removed_title = removed.get("title", "")
                 save_decks_meta_unlocked()
                 break
-    if removed_title:
-        _cleanup_user_unlocked_msg_id(int(msg_id))
+    if removed_title or mark_deleted:
+        _cleanup_user_unlocked_msg_id(int(msg_id), mark_deleted=mark_deleted)
         schedule_channel2_sync()
     return removed_title
 
@@ -625,28 +644,29 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
 def delete_lesson_and_channel_file(msg_id: int) -> tuple[bool, str, str]:
     """
     Web admin oynasidan yoki buyruqdan o'chirilganda:
-    1) CHANNEL_ID1 dagi dars faylini (xabarini) o'chiradi;
-    2) Server xotirasi va ro'yxatidan o'chiradi;
-    3) CHANNEL_ID2 dagi backup faylni yangilaydi.
+    1) CHANNEL_ID1 dagi dars faylini o'chirishga urinadi (48 soat o'tgan bo'lsa ham xato qaytarmaydi);
+    2) Server xotirasi va ro'yxatidan o'chiradi hamda deleted_msg_ids ga qo'shadi (kanaldan qayta o'qilmaydi);
+    3) CHANNEL_ID2 dagi avangard_backup.json faylini darhol yangilab, darsni 2-kanal bazasidan ham o'chiradi.
     """
     deck = get_deck_by_msg_id(msg_id)
     title = deck.get("title", f"Dars #{msg_id}") if deck else f"Dars #{msg_id}"
-    channel_note = ""
+    channel_note = "Veb va 2-kanal bazasidan o'chirildi"
 
     if CHANNEL_ID1 and int(msg_id) > 0:
         try:
             bot.delete_message(chat_id=CHANNEL_ID1, message_id=int(msg_id))
-            channel_note = "CHANNEL_ID1 dagi fayl ham o'chirildi"
+            channel_note = "1-kanal, veb va 2-kanal bazasidan butunlay o'chirildi"
         except Exception as e:
             err_txt = str(e).lower()
             if "message to delete not found" in err_txt or "message_id_invalid" in err_txt:
-                channel_note = "Kanalda avval o'chirilgan ekan"
+                channel_note = "Kanalda avval o'chirilgan ekan, bazadan tozalandi"
             else:
-                return False, title, f"Kanaldan fayl o'chmadi (bot kanalda admin ekanini tekshiring): {e}"
+                channel_note = "Veb va 2-kanal bazasidan o'chirildi (1-kanalda 48 soat o'tgani sababli qoldi, lekin qayta o'qilmaydi)"
 
-    removed_title = remove_deck_by_msg_id(int(msg_id))
+    removed_title = remove_deck_by_msg_id(int(msg_id), mark_deleted=True)
+    sync_backup_to_channel2()
     final_title = removed_title or title
-    return True, final_title, channel_note or "Ro'yxatdan o'chirildi"
+    return True, final_title, channel_note
 
 
 def check_channel_post_exists(msg_id: int):
@@ -690,81 +710,24 @@ def verify_channel_posts_alive() -> int:
     return removed_cnt
 
 
-active_bg_hydrations = set()
-bg_hydrations_lock = threading.Lock()
-
-
-def _render_pdf_page_range_to_ram(doc, start_idx: int, end_idx: int, prefix: str, topic_title: str, total: int):
-    """PDF ichidan faqat kerakli sahifa oralig'ini tezkor (dpi=105) rasmga o'giradi."""
-    rendered = {}
-    hi = min(total, max(start_idx, end_idx))
-    for i in range(max(0, start_idx), hi):
-        key = f"{prefix}_p{i+1}.webp"
-        with mem_lock:
-            exists = key in MEM_IMAGES
-        if exists:
-            rendered[i] = {"title": f"{topic_title} — {i+1}/{total}-bet", "image": key}
-            continue
-        pix = doc[i].get_pixmap(dpi=105, alpha=False)
-        pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        out = put_mem_image(pil_img, f"{prefix}_p{i+1}")
-        rendered[i] = {"title": f"{topic_title} — {i+1}/{total}-bet", "image": out}
-    return rendered
-
-
-def _bg_hydrate_remaining_pages(msg_id: int, pdf_path: str, prefix: str, topic_title: str, start_idx: int, cleanup_paths: list):
-    """Talaba 1-betni o'qiyotganda qolgan sahifalarni fonda navbatma-navbat tayyorlaydi."""
-    try:
-        if fitz is None or not os.path.exists(pdf_path):
-            return
-        doc = fitz.open(pdf_path)
-        total = len(doc)
-        try:
-            for i in range(max(0, start_idx), total):
-                if get_deck_by_msg_id(msg_id) is None:
-                    break
-                key = f"{prefix}_p{i+1}.webp"
-                with mem_lock:
-                    already = key in MEM_IMAGES
-                if not already:
-                    pix = doc[i].get_pixmap(dpi=105, alpha=False)
-                    pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    put_mem_image(pil_img, f"{prefix}_p{i+1}")
-                # Render 0.1 vCPU'ni bo'g'ib qo'ymaslik uchun har sahifa orasida qisqa pauza
-                time.sleep(0.06)
-        finally:
-            doc.close()
-    except Exception as e:
-        print(f"[BG progressive hydration error msg_id={msg_id}]: {e}")
-    finally:
-        for p in cleanup_paths:
-            try:
-                if p and os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
-        with bg_hydrations_lock:
-            active_bg_hydrations.discard(int(msg_id))
-
-
-def hydrate_deck_images_if_needed(msg_id: int, target_page: int = 0, full_sync: bool = False) -> bool:
+def hydrate_deck_images_if_needed(msg_id: int) -> bool:
     """
-    Sahifama-sahifa (Lazy) yuklash:
-    - To'liq darsni birato'la RAMga tiqmasdan, avval so'ralgan sahifa + keyingi 3 betni (1-4 betlar)
-      tezkor tayyorlaydi;
-    - Qolgan betlarni esa fonda bosqichma-bosqich yuklashda davom etadi (181-bet kelsa 1-bet LRU bo'yicha o'chadi).
+    RAM keshda slaydlar bo'lmasa, ADMIN_ID ga nusxa yubormasdan saqlangan file_id
+    orqali to'g'ridan-to'g'ri yuklab sahifalarni tayyorlaydi.
     """
+    if int(msg_id) in set(int(x) for x in load_state().get("deleted_msg_ids", [])):
+        remove_deck_by_msg_id(msg_id, mark_deleted=True)
+        return False
+
     deck = get_deck_by_msg_id(msg_id)
     if deck is None:
         return False
 
     slides = deck.get("slides", [])
-    if slides and not full_sync:
-        safe_idx = max(0, min(int(target_page), len(slides) - 1))
-        check_end = min(len(slides), safe_idx + 2)
+    if slides:
         with mem_lock:
-            window_ready = all(slides[i].get("image") in MEM_IMAGES for i in range(safe_idx, check_end))
-        if window_ready:
+            all_present = all(s.get("image") in MEM_IMAGES for s in slides)
+        if all_present:
             return True
 
     with hydration_lock:
@@ -772,11 +735,9 @@ def hydrate_deck_images_if_needed(msg_id: int, target_page: int = 0, full_sync: 
         if deck is None:
             return False
         slides = deck.get("slides", [])
-        if slides and not full_sync:
-            safe_idx = max(0, min(int(target_page), len(slides) - 1))
-            check_end = min(len(slides), safe_idx + 2)
+        if slides:
             with mem_lock:
-                if all(slides[i].get("image") in MEM_IMAGES for i in range(safe_idx, check_end)):
+                if all(s.get("image") in MEM_IMAGES for s in slides):
                     return True
 
         status = check_channel_post_exists(msg_id)
@@ -789,115 +750,50 @@ def hydrate_deck_images_if_needed(msg_id: int, target_page: int = 0, full_sync: 
         if not file_id:
             return False
 
-        raw_caption = (deck.get("caption") or "").strip()
-        fname = deck.get("file_name") or f"file_{msg_id}"
-        ext = os.path.splitext(fname)[1].lower()
-        doc_type = ext.lstrip(".") or deck.get("doc_type", "")
-        local_doc = os.path.join(TMP_DIR, f"{msg_id}_{fname}")
-
         try:
-            if not os.path.exists(local_doc):
-                file_info = bot.get_file(file_id)
-                raw_bytes = bot.download_file(file_info.file_path)
-                if media_type == "photo" or deck.get("doc_type") == "img":
-                    topic_title, note = parse_topic_meta(raw_caption, deck.get("title") or "Kanal rasmlari")
-                    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                    out = put_mem_image(img, f"p_{msg_id}")
-                    pages = [{"title": note or topic_title, "image": out}]
-                    add_slides_to_topic(
-                        topic_title, pages, msg_id=msg_id,
-                        file_name=deck.get("file_name") or topic_title,
-                        doc_type="img", raw_caption=raw_caption,
-                        file_id=file_id, media_type="photo"
-                    )
-                    return True
-                with open(local_doc, "wb") as f:
-                    f.write(raw_bytes)
+            file_info = bot.get_file(file_id)
+            raw_bytes = bot.download_file(file_info.file_path)
         except Exception as e:
             print(f"[Hydration download error msg_id={msg_id}]: {e}")
             return False
 
-        prefix = f"d_{msg_id}"
-        fallback_topic = deck.get("title") or clean_topic_name(os.path.splitext(fname)[0]) or "Yangi dars"
-        topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
+        raw_caption = (deck.get("caption") or "").strip()
 
-        # PDF va Office fayllari uchun tezkor sahifama-sahifa oqim
-        target_pdf = ""
-        cleanup_files = [local_doc]
-        if ext == ".pdf" and fitz is not None:
-            target_pdf = local_doc
-        elif ext in (".pptx", ".docx", ".xlsx") and fitz is not None:
-            native_pdf = convert_to_pdf_native(local_doc, ext, prefix)
-            if native_pdf and os.path.exists(native_pdf):
-                target_pdf = native_pdf
-                cleanup_files.append(native_pdf)
-
-        if target_pdf and fitz is not None:
+        if media_type == "photo" or deck.get("doc_type") == "img":
             try:
-                doc = fitz.open(target_pdf)
-                total = len(doc)
-                if total == 0:
-                    doc.close()
-                    return False
-
-                safe_idx = max(0, min(int(target_page), total - 1))
-                batch_end = total if full_sync else min(total, safe_idx + 4)
-                rendered_map = _render_pdf_page_range_to_ram(doc, safe_idx, batch_end, prefix, topic_title, total)
-                doc.close()
-
-                # Barcha sahifalar ro'yxatini shakllantiramiz (rasmlar esa talab bo'yicha va fonda keladi)
-                pages_meta = []
-                for i in range(total):
-                    if i in rendered_map:
-                        pages_meta.append(rendered_map[i])
-                    else:
-                        pages_meta.append({
-                            "title": f"{topic_title} — {i+1}/{total}-bet",
-                            "image": f"{prefix}_p{i+1}.webp"
-                        })
-
+                topic_title, note = parse_topic_meta(raw_caption, deck.get("title") or "Kanal rasmlari")
+                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                out = put_mem_image(img, f"p_{msg_id}")
+                pages = [{"title": note or topic_title, "image": out}]
                 add_slides_to_topic(
-                    topic_title, pages_meta, msg_id=msg_id,
-                    file_name=fname, doc_type=doc_type, raw_caption=raw_caption,
-                    file_id=file_id, media_type="document"
+                    topic_title, pages, msg_id=msg_id,
+                    file_name=deck.get("file_name") or topic_title,
+                    doc_type="img", raw_caption=raw_caption,
+                    file_id=file_id, media_type="photo"
                 )
-
-                # Agar qolgan sahifalar bo'lsa, fonda yuklashni davom ettiramiz
-                if batch_end < total:
-                    with bg_hydrations_lock:
-                        already_running = int(msg_id) in active_bg_hydrations
-                        if not already_running:
-                            active_bg_hydrations.add(int(msg_id))
-                    if not already_running:
-                        threading.Thread(
-                            target=_bg_hydrate_remaining_pages,
-                            args=(int(msg_id), target_pdf, prefix, topic_title, batch_end, cleanup_files),
-                            daemon=True
-                        ).start()
-                    return True
-                else:
-                    for p in cleanup_files:
-                        try:
-                            if os.path.exists(p):
-                                os.remove(p)
-                        except Exception:
-                            pass
-                    return True
+                return True
             except Exception as e:
-                print(f"[Lazy PDF hydration error]: {e}")
-                for p in cleanup_files:
-                    try:
-                        if os.path.exists(p):
-                            os.remove(p)
-                    except Exception:
-                        pass
+                print(f"[Hydration photo error]: {e}")
                 return False
 
-        # Fallback (fitz/LibreOffice bo'lmagan holatlar uchun)
+        fname = deck.get("file_name") or f"file_{msg_id}"
+        ext = os.path.splitext(fname)[1].lower()
+        doc_type = ext.lstrip(".") or deck.get("doc_type", "")
+        file_title = clean_topic_name(os.path.splitext(fname)[0])
+        local_doc = os.path.join(TMP_DIR, f"{msg_id}_{fname}")
+
         try:
+            with open(local_doc, "wb") as f:
+                f.write(raw_bytes)
+
             inside_title = extract_topic_from_doc(local_doc, ext)
-            topic_title, _ = parse_topic_meta(raw_caption, deck.get("title") or inside_title or fallback_topic)
-            if ext == ".pptx":
+            fallback_topic = deck.get("title") or file_title or inside_title or "Yangi dars"
+            topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
+
+            prefix = f"d_{msg_id}"
+            if ext == ".pdf":
+                pages = process_pdf(local_doc, prefix, topic_title)
+            elif ext == ".pptx":
                 pages = process_pptx(local_doc, prefix, topic_title)
             elif ext == ".docx":
                 pages = process_docx(local_doc, prefix, topic_title)
@@ -1225,11 +1121,23 @@ def add_slides_to_topic(
                 _cleanup_user_unlocked_msg_id(old_msg_id)
 
         save_decks_meta_unlocked()
-        schedule_channel2_sync()
-        return len(target["slides"])
+
+    if int(msg_id) > 0:
+        st = load_state()
+        del_list = [int(x) for x in st.get("deleted_msg_ids", [])]
+        if int(msg_id) in del_list:
+            st["deleted_msg_ids"] = [x for x in del_list if x != int(msg_id)]
+            save_state(st, sync_cloud=False)
+
+    schedule_channel2_sync()
+    with mem_lock:
+        for d in MEM_DECKS:
+            if int(d.get("msg_id", 0)) == int(msg_id):
+                return len(d.get("slides", []))
+    return len(new_pages)
 
 
-def process_pdf(file_path: str, prefix: str, topic_title: str, max_initial_pages: int = 4) -> list:
+def process_pdf(file_path: str, prefix: str, topic_title: str) -> list:
     pages = []
     if fitz is None:
         out = render_text_slide_webp(topic_title, "pymupdf (fitz) kutubxonasi o'rnatilmagan.", f"{prefix}_err")
@@ -1237,14 +1145,10 @@ def process_pdf(file_path: str, prefix: str, topic_title: str, max_initial_pages
 
     doc = fitz.open(file_path)
     total = len(doc)
-    initial_limit = total if max_initial_pages <= 0 else min(total, max_initial_pages)
-    for i in range(total):
-        if i < initial_limit:
-            pix = doc[i].get_pixmap(dpi=105, alpha=False)
-            pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            out = put_mem_image(pil_img, f"{prefix}_p{i+1}")
-        else:
-            out = f"{prefix}_p{i+1}.webp"
+    for i, page in enumerate(doc):
+        pix = page.get_pixmap(dpi=135)
+        pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        out = put_mem_image(pil_img, f"{prefix}_p{i+1}")
         pages.append({"title": f"{topic_title} — {i+1}/{total}-bet", "image": out})
     doc.close()
     return pages
@@ -1522,7 +1426,7 @@ WEB_TEMPLATE = """<!doctype html>
               <div class="lesson-meta">Sahifalar soni: {{ count }} ta</div>
               {% if is_admin %}
                 <div class="admin-del-row">
-                  <button type="button" class="web-btn danger" onclick="adminDeleteLesson({{ d.msg_id }}, {{ d.title | tojson }}, this, false)">
+                  <button type="button" class="web-btn danger js-del-lesson" data-mid="{{ d.msg_id }}" data-redirect="0">
                     🗑 Dars va kanal faylini o'chirish
                   </button>
                 </div>
@@ -1577,7 +1481,7 @@ WEB_TEMPLATE = """<!doctype html>
       {% if is_admin %}
         <div class="admin-deck-footer">
           <span style="color:#94a3b8; font-size:13px;">👑 Admin boshqaruvi (kanaldan ham o'chadi):</span>
-          <button type="button" class="web-btn danger" onclick="adminDeleteLesson({{ deck.msg_id }}, {{ deck.title | tojson }}, this, true)">
+          <button type="button" class="web-btn danger js-del-lesson" data-mid="{{ deck.msg_id }}" data-redirect="1">
             🗑 Dars va kanal faylini o'chirish
           </button>
         </div>
@@ -1838,39 +1742,83 @@ WEB_TEMPLATE = """<!doctype html>
 <script>
   const PAGE_TOKEN = {{ token | default('') | tojson }};
 
-  async function adminDeleteLesson(msgId, title, btn, redirectHome) {
-    if (!confirm('"' + title + '" darsini ham vebdan, ham kanaldagi fayl bilan birga butunlay o\'chirmoqchimisiz?')) {
-      return;
+  function showToastNotice(msg) {
+    let el = document.getElementById('adminToastNotice');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'adminToastNotice';
+      el.style.cssText = 'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#0f172a;border:1px solid #38bdf8;color:#f8fafc;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;z-index:9999;max-width:92vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,0.45);';
+      document.body.appendChild(el);
     }
-    const oldText = btn.innerHTML;
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => { el.style.display = 'none'; }, 4000);
+  }
+
+  async function executeAdminDelete(btn) {
+    const msgId = Number(btn.getAttribute('data-mid') || 0);
+    const redirectHome = btn.getAttribute('data-redirect') === '1';
+    const defaultLabel = "🗑 Dars va kanal faylini o'chirish";
+
     btn.disabled = true;
-    btn.textContent = '⏳ O\'chirilmoqda...';
+    btn.textContent = "⏳ O'chirilmoqda...";
 
     try {
-      const resp = await fetch('/api/admin/delete_lesson', {
+      const url = '/api/admin/delete_lesson?t=' + encodeURIComponent(PAGE_TOKEN) + '&msg_id=' + encodeURIComponent(msgId);
+      const resp = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ t: PAGE_TOKEN, msg_id: msgId })
       });
       const res = await resp.json();
       if (res.ok) {
+        showToastNotice('✅ ' + (res.note || "O'chirildi"));
         if (redirectHome) {
-          window.location.href = '/?t=' + encodeURIComponent(PAGE_TOKEN);
+          setTimeout(() => {
+            window.location.href = '/?t=' + encodeURIComponent(PAGE_TOKEN);
+          }, 400);
         } else {
           const row = document.getElementById('lesson-row-' + msgId);
           if (row) row.remove();
         }
       } else {
-        alert('❌ Xatolik: ' + (res.error || 'O\'chirib bo\'lmadi'));
+        showToastNotice('❌ Xatolik: ' + (res.error || "O'chirib bo'lmadi"));
         btn.disabled = false;
-        btn.innerHTML = oldText;
+        btn.removeAttribute('data-armed');
+        btn.style.background = '';
+        btn.textContent = defaultLabel;
       }
     } catch (e) {
-      alert('❌ Server bilan aloqa uzildi.');
+      showToastNotice('❌ Server bilan aloqa uzildi');
       btn.disabled = false;
-      btn.innerHTML = oldText;
+      btn.removeAttribute('data-armed');
+      btn.style.background = '';
+      btn.textContent = defaultLabel;
     }
   }
+
+  document.addEventListener('click', function (ev) {
+    const btn = ev.target.closest('.js-del-lesson');
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    if (btn.getAttribute('data-armed') === '1') {
+      clearTimeout(btn._armTimer);
+      executeAdminDelete(btn);
+    } else {
+      btn.setAttribute('data-armed', '1');
+      btn.style.background = '#991b1b';
+      btn.textContent = "⚠️ Tasdiqlash: Ha, o'chirilsin!";
+      clearTimeout(btn._armTimer);
+      btn._armTimer = setTimeout(() => {
+        btn.removeAttribute('data-armed');
+        btn.style.background = '';
+        btn.textContent = "🗑 Dars va kanal faylini o'chirish";
+      }, 5000);
+    }
+  });
 
   function closeMiniApp() {
     const tg = window.Telegram && window.Telegram.WebApp;
@@ -1999,7 +1947,7 @@ def web_home():
     return render_template_string(WEB_TEMPLATE, mode="home", decks=decks, token=token, is_admin=is_adm)
 
 
-@app.route("/api/admin/delete_lesson", methods=["POST"])
+@app.route("/api/admin/delete_lesson", methods=["POST", "GET"])
 def api_admin_delete_lesson():
     body = request.get_json(silent=True) or {}
     token = str(body.get("t") or request.args.get("t") or "")
@@ -2007,8 +1955,9 @@ def api_admin_delete_lesson():
     if u is None or int(u.get("tg_id", 0)) != ADMIN_ID:
         return jsonify({"ok": False, "error": "Faqat admin o'chira oladi"}), 403
 
+    raw_mid = body.get("msg_id") if body.get("msg_id") is not None else request.args.get("msg_id", 0)
     try:
-        msg_id = int(body.get("msg_id", 0))
+        msg_id = int(raw_mid)
     except (ValueError, TypeError):
         msg_id = 0
 
@@ -2075,12 +2024,7 @@ def web_deck(msg_id: int):
                 token=token
             ), 403
 
-    try:
-        req_page_idx = max(0, int(request.args.get("page", "0")))
-    except ValueError:
-        req_page_idx = 0
-
-    if not hydrate_deck_images_if_needed(msg_id, target_page=req_page_idx):
+    if not hydrate_deck_images_if_needed(msg_id):
         return render_template_string(
             WEB_TEMPLATE,
             mode="denied",
@@ -2133,11 +2077,7 @@ def web_img(filename: str):
             mid = int(request.args.get("mid", "0"))
         except ValueError:
             mid = 0
-        page_guess = 0
-        m_page = re.search(r"_p(\d+)\.webp$", filename)
-        if m_page:
-            page_guess = max(0, int(m_page.group(1)) - 1)
-        if mid > 0 and hydrate_deck_images_if_needed(mid, target_page=page_guess):
+        if mid > 0 and hydrate_deck_images_if_needed(mid):
             raw = get_mem_image_lru(filename)
 
     if not raw:
@@ -3519,11 +3459,8 @@ def handle_channel_material_bg(message):
                 topic_title, _ = parse_topic_meta(raw_caption, fallback_topic)
 
                 prefix = f"d_{message.message_id}"
-                keep_local_for_bg = False
                 if ext == ".pdf":
-                    pages = process_pdf(local_doc, prefix, topic_title, max_initial_pages=4)
-                    if len(pages) > 4:
-                        keep_local_for_bg = True
+                    pages = process_pdf(local_doc, prefix, topic_title)
                 elif ext == ".pptx":
                     pages = process_pptx(local_doc, prefix, topic_title)
                 elif ext == ".docx":
@@ -3540,22 +3477,12 @@ def handle_channel_material_bg(message):
                     file_id=doc_obj.file_id, media_type="document"
                 )
                 notify_admin_channel_table(topic_title, len(pages))
-
-                if keep_local_for_bg:
-                    with bg_hydrations_lock:
-                        active_bg_hydrations.add(int(message.message_id))
-                    threading.Thread(
-                        target=_bg_hydrate_remaining_pages,
-                        args=(int(message.message_id), local_doc, prefix, topic_title, 4, [local_doc]),
-                        daemon=True
-                    ).start()
             finally:
-                if not keep_local_for_bg:
-                    try:
-                        if os.path.exists(local_doc):
-                            os.remove(local_doc)
-                    except Exception:
-                        pass
+                try:
+                    if os.path.exists(local_doc):
+                        os.remove(local_doc)
+                except Exception:
+                    pass
     except Exception as e:
         print(f"[Channel material error]: {e}")
 
