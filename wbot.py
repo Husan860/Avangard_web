@@ -1,9 +1,12 @@
 import os
 import io
 import re
+import gc
 import json
 import time
 import hmac
+import struct
+import ctypes
 import hashlib
 import secrets
 import shutil
@@ -24,7 +27,7 @@ from flask import Flask, Response, render_template_string, redirect, url_for, re
 from PIL import Image, ImageDraw, ImageFont
 
 try:
-    import fitz  # pymupdf
+    import fitz  # pymupdf (C/C++ MuPDF engine)
 except ImportError:
     fitz = None
 
@@ -60,13 +63,13 @@ elif BOT_TOKEN:
 else:
     SECRET_KEY = secrets.token_hex(24)
 
-# Server RAM himoyasi: 180 ta sahifa oldindan yuklanib tayyor turadi (+180 -1 LRU)
-MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "180"))
+# Server RAM himoyasi (512 MB Render uchun optimal LRU kesh)
+MAX_RAM_IMAGES = int(os.getenv("MAX_RAM_IMAGES", "75"))
 MAX_DISK_CACHED_DOCS = int(os.getenv("MAX_DISK_CACHED_DOCS", "6"))
 
-# Xavfsizlik limitlari
-DAILY_IMG_LIMIT = int(os.getenv("DAILY_IMG_LIMIT", "300"))
-MINUTE_IMG_LIMIT = int(os.getenv("MINUTE_IMG_LIMIT", "90"))
+# Xavfsizlik limitlari (2 ta to'liq darsni telefon keshiga avto-yuklashga moslangan)
+DAILY_IMG_LIMIT = int(os.getenv("DAILY_IMG_LIMIT", "1200"))
+MINUTE_IMG_LIMIT = int(os.getenv("MINUTE_IMG_LIMIT", "450"))
 PROMO_MAX_ATTEMPTS = int(os.getenv("PROMO_MAX_ATTEMPTS", "15"))
 INACTIVE_DAYS_LIMIT = int(os.getenv("INACTIVE_DAYS_LIMIT", "30"))
 
@@ -78,10 +81,213 @@ BACKUP_FILENAME = "avangard_backup.json"
 
 os.makedirs(TMP_DIR, exist_ok=True)
 
+
+# ==================== C++ NATIVE ACCELERATION ENGINE ====================
+
+CPP_FAST_SOURCE = r"""
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <algorithm>
+
+extern "C" {
+
+// GIL-free C++ bilinear RGB image downscaler
+int fast_downscale_rgb(
+    const uint8_t* src, int src_w, int src_h,
+    uint8_t* dst, int dst_w, int dst_h
+) {
+    if (!src || !dst || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        return -1;
+    }
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_w);
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_h);
+
+    for (int y = 0; y < dst_h; ++y) {
+        float fy = (y + 0.5f) * scale_y - 0.5f;
+        int y0 = static_cast<int>(fy);
+        if (y0 < 0) y0 = 0;
+        int y1 = std::min(y0 + 1, src_h - 1);
+        float wy = fy - static_cast<float>(y0);
+        if (wy < 0.0f) wy = 0.0f;
+        const float wy_inv = 1.0f - wy;
+
+        const uint8_t* row0 = src + static_cast<size_t>(y0) * src_w * 3;
+        const uint8_t* row1 = src + static_cast<size_t>(y1) * src_w * 3;
+        uint8_t* out_row = dst + static_cast<size_t>(y) * dst_w * 3;
+
+        for (int x = 0; x < dst_w; ++x) {
+            float fx = (x + 0.5f) * scale_x - 0.5f;
+            int x0 = static_cast<int>(fx);
+            if (x0 < 0) x0 = 0;
+            int x1 = std::min(x0 + 1, src_w - 1);
+            float wx = fx - static_cast<float>(x0);
+            if (wx < 0.0f) wx = 0.0f;
+            const float wx_inv = 1.0f - wx;
+
+            const float w00 = wy_inv * wx_inv;
+            const float w01 = wy_inv * wx;
+            const float w10 = wy * wx_inv;
+            const float w11 = wy * wx;
+
+            const uint8_t* p00 = row0 + x0 * 3;
+            const uint8_t* p01 = row0 + x1 * 3;
+            const uint8_t* p10 = row1 + x0 * 3;
+            const uint8_t* p11 = row1 + x1 * 3;
+
+            out_row[x * 3 + 0] = static_cast<uint8_t>(p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11 + 0.5f);
+            out_row[x * 3 + 1] = static_cast<uint8_t>(p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11 + 0.5f);
+            out_row[x * 3 + 2] = static_cast<uint8_t>(p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11 + 0.5f);
+        }
+    }
+    return 0;
+}
+
+// Single-pass C++ binary frame packer: [uint32_le index][uint32_le len][bytes...]
+int pack_chunk_frames(
+    int count,
+    const uint32_t* indices,
+    const uint32_t* lengths,
+    const uint8_t* const* buffers,
+    uint8_t* out_buf,
+    size_t out_capacity
+) {
+    if (count < 0 || !out_buf) return -1;
+    size_t offset = 0;
+    for (int i = 0; i < count; ++i) {
+        uint32_t idx = indices[i];
+        uint32_t len = lengths[i];
+        if (offset + 8 + static_cast<size_t>(len) > out_capacity) {
+            return -2;
+        }
+        std::memcpy(out_buf + offset, &idx, 4);
+        std::memcpy(out_buf + offset + 4, &len, 4);
+        if (len > 0 && buffers[i] != nullptr) {
+            std::memcpy(out_buf + offset + 8, buffers[i], len);
+        }
+        offset += 8 + static_cast<size_t>(len);
+    }
+    return static_cast<int>(offset);
+}
+
+}
+"""
+
+_cpp_lib = None
+
+
+def init_cpp_accelerator():
+    global _cpp_lib
+    try:
+        ext = ".dll" if os.name == "nt" else ".so"
+        so_path = os.path.join(TMP_DIR, f"libavangard_fast{ext}")
+        cpp_path = os.path.join(TMP_DIR, "avangard_fast.cpp")
+        if not os.path.exists(so_path):
+            compiler = shutil.which("g++") or shutil.which("clang++")
+            if not compiler:
+                return None
+            with open(cpp_path, "w", encoding="utf-8") as f:
+                f.write(CPP_FAST_SOURCE)
+            cmd = [compiler, "-O3", "-shared", cpp_path, "-o", so_path]
+            if os.name != "nt":
+                cmd.insert(2, "-fPIC")
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+            if res.returncode != 0 or not os.path.exists(so_path):
+                return None
+
+        lib = ctypes.CDLL(so_path)
+        lib.fast_downscale_rgb.argtypes = [
+            ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.fast_downscale_rgb.restype = ctypes.c_int
+
+        lib.pack_chunk_frames.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.pack_chunk_frames.restype = ctypes.c_int
+        _cpp_lib = lib
+        print("[C++ Accelerator OK]: libavangard_fast faollashtirildi.")
+        return lib
+    except Exception as e:
+        print(f"[C++ Accelerator fallback]: {e}")
+        return None
+
+
+init_cpp_accelerator()
+
+
+def fast_resize_rgb_image(img: Image.Image, max_w: int = 1160) -> Image.Image:
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if img.width <= max_w:
+        return img
+    ratio = max_w / float(img.width)
+    new_w = max_w
+    new_h = max(1, int(img.height * ratio))
+
+    if _cpp_lib is not None:
+        try:
+            src_bytes = img.tobytes()
+            dst_buf = ctypes.create_string_buffer(new_w * new_h * 3)
+            rc = _cpp_lib.fast_downscale_rgb(
+                src_bytes, img.width, img.height,
+                dst_buf, new_w, new_h
+            )
+            if rc == 0:
+                return Image.frombytes("RGB", (new_w, new_h), dst_buf.raw)
+        except Exception:
+            pass
+
+    return img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+
+
+def pack_binary_frames(frames: list[tuple[int, bytes]]) -> bytes:
+    """
+    Bir nechta WebP sahifalarni yagona tezkor binar oqimga joylaydi:
+    [uint32_le count] + har bir sahifa uchun [uint32_le page_idx][uint32_le length][webp_bytes]
+    """
+    cnt = len(frames)
+    header = struct.pack("<I", cnt)
+    if cnt == 0:
+        return header
+
+    total_payload = sum(8 + len(b) for _, b in frames)
+    if _cpp_lib is not None:
+        try:
+            indices_arr = (ctypes.c_uint32 * cnt)(*[int(i) for i, _ in frames])
+            lengths_arr = (ctypes.c_uint32 * cnt)(*[len(b) for _, b in frames])
+            buffers_arr = (ctypes.c_char_p * cnt)(*[b for _, b in frames])
+            out_buf = ctypes.create_string_buffer(total_payload)
+            written = _cpp_lib.pack_chunk_frames(
+                cnt, indices_arr, lengths_arr, buffers_arr, out_buf, total_payload
+            )
+            if written == total_payload:
+                return header + out_buf.raw
+        except Exception:
+            pass
+
+    out = bytearray(4 + total_payload)
+    out[0:4] = header
+    pos = 4
+    for idx, raw in frames:
+        ln = len(raw)
+        struct.pack_into("<II", out, pos, int(idx), ln)
+        pos += 8
+        out[pos:pos + ln] = raw
+        pos += ln
+    return bytes(out)
+
+
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
 
-# ==================== PERSISTENT META + 180 PRELOAD & +180 -1 LRU RAM CACHE ====================
+# ==================== PERSISTENT META + LRU RAM CACHE ====================
 MEM_DECKS = []
 MEM_IMAGES = OrderedDict()
 mem_lock = threading.Lock()
@@ -90,9 +296,10 @@ doc_prep_locks = {}
 doc_prep_master_lock = threading.Lock()
 page_render_locks = {}
 page_render_master_lock = threading.Lock()
+render_semaphore = threading.Semaphore(2)
 sync2_lock = threading.Lock()
-preload_lock = threading.Lock()
-preload_in_progress = False
+warming_lessons = set()
+warming_lock = threading.Lock()
 user_steps = {}
 
 last_phone_prompt = {}
@@ -141,30 +348,34 @@ def get_daily_img_usage(tg_id: int) -> tuple[int, int]:
     return used, remain
 
 
-def check_img_rate_limit(tg_id: int) -> tuple[bool, str]:
+def check_img_rate_limit(tg_id: int, cost: int = 1, is_batch: bool = False) -> tuple[bool, str]:
     if tg_id == ADMIN_ID:
         return True, ""
 
     now = time.time()
     today = int(now // 86400)
+    step = max(1, int(cost))
 
     with rate_lock:
-        recent = [t for t in user_minute_reqs.get(tg_id, []) if now - t < 60]
-        if len(recent) >= MINUTE_IMG_LIMIT:
+        if not is_batch:
+            recent = [t for t in user_minute_reqs.get(tg_id, []) if now - t < 60]
+            if len(recent) >= MINUTE_IMG_LIMIT:
+                user_minute_reqs[tg_id] = recent
+                return False, "Juda tez so'rov yuborildi. Biroz kuting."
+            recent.append(now)
             user_minute_reqs[tg_id] = recent
-            return False, "Juda tez so'rov yuborildi. 1 daqiqa kuting."
-        recent.append(now)
-        user_minute_reqs[tg_id] = recent
 
         rec = user_daily_reqs.get(tg_id)
         if not rec or rec["day"] != today:
-            user_daily_reqs[tg_id] = {"day": today, "count": 1}
+            if step > DAILY_IMG_LIMIT:
+                return False, f"Kunlik limit ({DAILY_IMG_LIMIT} ta sahifa) tugadi."
+            user_daily_reqs[tg_id] = {"day": today, "count": step}
             return True, ""
 
-        if rec["count"] >= DAILY_IMG_LIMIT:
+        if rec["count"] + step > DAILY_IMG_LIMIT:
             return False, f"Kunlik limit ({DAILY_IMG_LIMIT} ta sahifa) tugadi. Ertaga qayta urining."
 
-        rec["count"] += 1
+        rec["count"] += step
         return True, ""
 
 
@@ -543,7 +754,7 @@ def make_deck_link(tg_id: int, msg_id: int, page: int = 0) -> str:
     return f"{base_web_url()}/deck/{msg_id}?page={page}&t={tok}&tg_id={tg_id}"
 
 
-# ==================== PERSISTENT META & 180 PRELOAD + LRU RAM CACHE ====================
+# ==================== PERSISTENT META & LRU RAM CACHE ====================
 
 def save_decks_meta_unlocked():
     meta_list = []
@@ -603,18 +814,11 @@ def get_deck_by_msg_id(msg_id: int):
 
 def put_mem_image(img: Image.Image, key_base: str) -> str:
     """
-    Rasmni WEBP ga o'giradi va 180 talik LRU RAM keshda saqlaydi.
-    181-sahifa qo'shilganda eng uzoq ishlatilmagan 1 ta sahifa avtomatik o'chiriladi (+180 -1).
+    Rasmni C++ bilan tezlashtirilgan o'lchamga keltirib WEBP ga o'giradi va LRU RAM keshda saqlaydi.
     """
-    if img.mode not in ("RGB", "RGBA"):
-        img = img.convert("RGB")
-    max_w = 1280
-    if img.width > max_w:
-        ratio = max_w / float(img.width)
-        new_h = max(1, int(img.height * ratio))
-        img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+    img = fast_resize_rgb_image(img, max_w=1160)
     buf = io.BytesIO()
-    img.save(buf, "WEBP", quality=80, method=4)
+    img.save(buf, "WEBP", quality=76, method=2)
     key = key_base if key_base.endswith(".webp") else f"{key_base}.webp"
     with mem_lock:
         if key in MEM_IMAGES:
@@ -665,6 +869,8 @@ def _trim_disk_doc_cache():
     try:
         entries = []
         for fn in os.listdir(TMP_DIR):
+            if fn.startswith("libavangard_fast") or fn == "avangard_fast.cpp":
+                continue
             fp = os.path.join(TMP_DIR, fn)
             if os.path.isfile(fp):
                 entries.append((os.path.getmtime(fp), fp))
@@ -713,7 +919,6 @@ def remove_deck_by_msg_id(msg_id: int, mark_deleted: bool = True) -> str:
     if removed_title or mark_deleted:
         _cleanup_user_unlocked_msg_id(int(msg_id), mark_deleted=mark_deleted)
         schedule_channel2_sync()
-        trigger_preload_180()
     return removed_title
 
 
@@ -782,7 +987,6 @@ def channel_sync_loop():
         time.sleep(300)
         try:
             verify_channel_posts_alive()
-            trigger_preload_180()
         except Exception as e:
             print(f"[Channel sync loop error]: {e}")
 
@@ -832,36 +1036,36 @@ def wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> li
 
 
 def render_text_slide_webp(title: str, body: str, key_base: str, page_num: int = 1, total_pages: int = 1) -> str:
-    W, H = 1280, 720
+    W, H = 1160, 652
     img = Image.new("RGB", (W, H), color=(248, 250, 252))
     draw = ImageDraw.Draw(img)
 
-    draw.rectangle([0, 0, W, 92], fill=(15, 23, 42))
-    title_font = get_font(30, bold=True)
-    body_font = get_font(26, bold=False)
-    meta_font = get_font(20, bold=True)
+    draw.rectangle([0, 0, W, 84], fill=(15, 23, 42))
+    title_font = get_font(28, bold=True)
+    body_font = get_font(24, bold=False)
+    meta_font = get_font(18, bold=True)
 
     clean_title = (title or "Dars sahifasi")[:65]
-    draw.text((32, 28), clean_title, fill=(255, 255, 255), font=title_font)
-    draw.text((W - 150, 34), f"{page_num}/{total_pages}", fill=(148, 163, 184), font=meta_font)
+    draw.text((28, 25), clean_title, fill=(255, 255, 255), font=title_font)
+    draw.text((W - 135, 30), f"{page_num}/{total_pages}", fill=(148, 163, 184), font=meta_font)
 
-    lines = wrap_lines(draw, body or "", body_font, W - 96)
-    y = 124
-    line_height = 36
+    lines = wrap_lines(draw, body or "", body_font, W - 88)
+    y = 112
+    line_height = 33
     for line in lines:
-        if y + line_height > H - 64:
-            draw.text((48, y), "... (davomi keyingi sahifada)", fill=(100, 116, 139), font=meta_font)
+        if y + line_height > H - 56:
+            draw.text((44, y), "... (davomi keyingi sahifada)", fill=(100, 116, 139), font=meta_font)
             break
-        draw.text((48, y), line, fill=(30, 41, 59), font=body_font)
+        draw.text((44, y), line, fill=(30, 41, 59), font=body_font)
         y += line_height
 
-    draw.line([(32, H - 48), (W - 32, H - 48)], fill=(203, 213, 225), width=2)
-    draw.text((32, H - 38), "Web Slayd Ko'ruvchi • Avangard", fill=(100, 116, 139), font=meta_font)
+    draw.line([(28, H - 44), (W - 28, H - 44)], fill=(203, 213, 225), width=2)
+    draw.text((28, H - 34), "Web Slayd Ko'ruvchi • Avangard", fill=(100, 116, 139), font=meta_font)
 
     return put_mem_image(img, key_base)
 
 
-# ==================== ON-DEMAND & 180-PRELOAD RENDERING ENGINE ====================
+# ==================== ON-DEMAND & C++ RENDERING ENGINE ====================
 
 def find_soffice():
     path = shutil.which("soffice") or shutil.which("libreoffice")
@@ -1138,7 +1342,7 @@ def build_slides_metadata_only(file_path: str, ext: str, msg_id: int, topic_titl
         ]
 
     if ext == ".xlsx" and openpyxl is not None:
-        wb = openpyxl.load_workbook(file_path, read_only=True)
+        wb = openpyxl.load_workbook(file_path, data_only=True)
         sheets = list(wb.sheetnames)
         wb.close()
         total = max(1, len(sheets))
@@ -1167,7 +1371,7 @@ def _extract_pptx_slide_texts(slide) -> list[str]:
 
 def render_single_page_on_demand(msg_id: int, filename: str) -> bytes | None:
     """
-    Aynan so'ralgan sahifani render qiladi va 180 talik RAM keshga qo'yadi.
+    Aynan so'ralgan sahifani C++ MuPDF + C++ resize bilan render qiladi va RAM keshga qo'yadi.
     """
     raw = get_mem_image_lru(filename)
     if raw is not None:
@@ -1202,128 +1406,139 @@ def render_single_page_on_demand(msg_id: int, filename: str) -> bytes | None:
         topic_title = deck.get("title") or "Dars"
         media_type = (deck.get("media_type") or "").strip()
 
-        # 1. Rasm post bo'lsa
-        if media_type == "photo" or deck.get("doc_type") == "img":
-            file_id = (deck.get("file_id") or "").strip()
-            if not file_id:
+        with render_semaphore:
+            raw = get_mem_image_lru(filename)
+            if raw is not None:
+                return raw
+
+            # 1. Rasm post bo'lsa
+            if media_type == "photo" or deck.get("doc_type") == "img":
+                file_id = (deck.get("file_id") or "").strip()
+                if not file_id:
+                    return None
+                try:
+                    f_info = bot.get_file(file_id)
+                    img_bytes = bot.download_file(f_info.file_path)
+                    img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                    put_mem_image(img, filename)
+                    return get_mem_image_lru(filename)
+                except Exception as e:
+                    print(f"[Photo on-demand error]: {e}")
+                    return None
+
+            # 2. Hujjat (PDF / PPTX / DOCX / XLSX) dan sahifani render qilish
+            src_path, actual_ext = ensure_local_source_file(msg_id)
+            if not src_path or not os.path.exists(src_path):
                 return None
+
             try:
-                f_info = bot.get_file(file_id)
-                img_bytes = bot.download_file(f_info.file_path)
-                img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-                put_mem_image(img, filename)
+                if actual_ext == ".pdf" and fitz is not None:
+                    doc = fitz.open(src_path)
+                    if len(doc) == 0:
+                        doc.close()
+                        return None
+                    safe_idx = max(0, min(page_idx, len(doc) - 1))
+                    pix = doc[safe_idx].get_pixmap(dpi=115, alpha=False)
+                    pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    doc.close()
+                    try:
+                        fitz.TOOLS.store_shrink(100)
+                    except Exception:
+                        pass
+                    put_mem_image(pil_img, filename)
+                    return get_mem_image_lru(filename)
+
+                if actual_ext == ".pptx" and Presentation is not None:
+                    prs = Presentation(src_path)
+                    if not prs.slides:
+                        return None
+                    safe_idx = max(0, min(page_idx, len(prs.slides) - 1))
+                    slide = prs.slides[safe_idx]
+                    texts = _extract_pptx_slide_texts(slide)
+                    bg_img = None
+                    for shape in slide.shapes:
+                        if shape.shape_type == 13 and bg_img is None:
+                            try:
+                                bg_img = Image.open(io.BytesIO(shape.image.blob)).convert("RGB")
+                            except Exception:
+                                pass
+                    slide_title = texts[0] if texts else f"{topic_title} — Slayd {safe_idx + 1}"
+                    body_txt = "\n\n".join(texts[1:]) if len(texts) > 1 else ("\n\n".join(texts) if texts else "")
+                    if bg_img is not None:
+                        canvas = bg_img.resize((1160, 652))
+                        if body_txt:
+                            overlay = Image.new("RGBA", (1160, 652), (15, 23, 42, 165))
+                            canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+                            draw = ImageDraw.Draw(canvas)
+                            t_font = get_font(28, bold=True)
+                            b_font = get_font(23, bold=False)
+                            draw.text((44, 32), slide_title[:60], fill=(255, 255, 255), font=t_font)
+                            y = 92
+                            for line in wrap_lines(draw, body_txt, b_font, 1070):
+                                if y > 590:
+                                    break
+                                draw.text((44, y), line, fill=(241, 245, 249), font=b_font)
+                                y += 31
+                        put_mem_image(canvas, filename)
+                    else:
+                        render_text_slide_webp(slide_title, body_txt or "Slayd tasviri", filename, safe_idx + 1, total_pages)
+                    return get_mem_image_lru(filename)
+
+                if actual_ext == ".docx" and docx is not None:
+                    d = docx.Document(src_path)
+                    chunks = []
+                    buf = ""
+                    for p in d.paragraphs:
+                        txt = p.text.strip()
+                        if not txt:
+                            continue
+                        if len(buf) + len(txt) + 2 > 950 and buf:
+                            chunks.append(buf)
+                            buf = txt
+                        else:
+                            buf = f"{buf}\n\n{txt}" if buf else txt
+                    if buf:
+                        chunks.append(buf)
+                    if not chunks:
+                        chunks = ["Hujjatda matn topilmadi."]
+                    safe_idx = max(0, min(page_idx, len(chunks) - 1))
+                    render_text_slide_webp(
+                        f"{topic_title} ({safe_idx+1}/{len(chunks)})",
+                        chunks[safe_idx],
+                        filename,
+                        safe_idx + 1,
+                        len(chunks)
+                    )
+                    return get_mem_image_lru(filename)
+
+                if actual_ext == ".xlsx" and openpyxl is not None:
+                    wb = openpyxl.load_workbook(src_path, data_only=True)
+                    sheets = wb.sheetnames
+                    safe_idx = max(0, min(page_idx, len(sheets) - 1))
+                    s_name = sheets[safe_idx]
+                    ws = wb[s_name]
+                    rows_txt = []
+                    for r in list(ws.iter_rows(values_only=True))[:22]:
+                        vals = [str(c) if c is not None else "" for c in r]
+                        if any(vals):
+                            rows_txt.append(" | ".join(vals[:8]))
+                    wb.close()
+                    body = "\n".join(rows_txt) if rows_txt else "Bo'sh jadval varag'i."
+                    render_text_slide_webp(f"{topic_title} — {s_name}", body, filename, safe_idx + 1, max(1, len(sheets)))
+                    return get_mem_image_lru(filename)
+
+                fname = deck.get("file_name") or topic_title
+                render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {actual_ext}", filename)
                 return get_mem_image_lru(filename)
             except Exception as e:
-                print(f"[Photo on-demand error]: {e}")
+                print(f"[On-demand page render error msg_id={msg_id}, file={filename}]: {e}")
                 return None
 
-        # 2. Hujjat (PDF / PPTX / DOCX / XLSX) dan aynan 1 ta sahifani render qilish
-        src_path, actual_ext = ensure_local_source_file(msg_id)
-        if not src_path or not os.path.exists(src_path):
-            return None
 
-        try:
-            if actual_ext == ".pdf" and fitz is not None:
-                doc = fitz.open(src_path)
-                if len(doc) == 0:
-                    doc.close()
-                    return None
-                safe_idx = max(0, min(page_idx, len(doc) - 1))
-                pix = doc[safe_idx].get_pixmap(dpi=128)
-                pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                doc.close()
-                put_mem_image(pil_img, filename)
-                return get_mem_image_lru(filename)
-
-            if actual_ext == ".pptx" and Presentation is not None:
-                prs = Presentation(src_path)
-                if not prs.slides:
-                    return None
-                safe_idx = max(0, min(page_idx, len(prs.slides) - 1))
-                slide = prs.slides[safe_idx]
-                texts = _extract_pptx_slide_texts(slide)
-                bg_img = None
-                for shape in slide.shapes:
-                    if shape.shape_type == 13 and bg_img is None:
-                        try:
-                            bg_img = Image.open(io.BytesIO(shape.image.blob)).convert("RGB")
-                        except Exception:
-                            pass
-                slide_title = texts[0] if texts else f"{topic_title} — Slayd {safe_idx + 1}"
-                body_txt = "\n\n".join(texts[1:]) if len(texts) > 1 else ("\n\n".join(texts) if texts else "")
-                if bg_img is not None:
-                    canvas = bg_img.resize((1280, 720))
-                    if body_txt:
-                        overlay = Image.new("RGBA", (1280, 720), (15, 23, 42, 165))
-                        canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
-                        draw = ImageDraw.Draw(canvas)
-                        t_font = get_font(32, bold=True)
-                        b_font = get_font(25, bold=False)
-                        draw.text((48, 36), slide_title[:60], fill=(255, 255, 255), font=t_font)
-                        y = 100
-                        for line in wrap_lines(draw, body_txt, b_font, 1180):
-                            if y > 650:
-                                break
-                            draw.text((48, y), line, fill=(241, 245, 249), font=b_font)
-                            y += 34
-                    put_mem_image(canvas, filename)
-                else:
-                    render_text_slide_webp(slide_title, body_txt or "Slayd tasviri", filename, safe_idx + 1, total_pages)
-                return get_mem_image_lru(filename)
-
-            if actual_ext == ".docx" and docx is not None:
-                d = docx.Document(src_path)
-                chunks = []
-                buf = ""
-                for p in d.paragraphs:
-                    txt = p.text.strip()
-                    if not txt:
-                        continue
-                    if len(buf) + len(txt) + 2 > 950 and buf:
-                        chunks.append(buf)
-                        buf = txt
-                    else:
-                        buf = f"{buf}\n\n{txt}" if buf else txt
-                if buf:
-                    chunks.append(buf)
-                if not chunks:
-                    chunks = ["Hujjatda matn topilmadi."]
-                safe_idx = max(0, min(page_idx, len(chunks) - 1))
-                render_text_slide_webp(
-                    f"{topic_title} ({safe_idx+1}/{len(chunks)})",
-                    chunks[safe_idx],
-                    filename,
-                    safe_idx + 1,
-                    len(chunks)
-                )
-                return get_mem_image_lru(filename)
-
-            if actual_ext == ".xlsx" and openpyxl is not None:
-                wb = openpyxl.load_workbook(src_path, data_only=True)
-                sheets = wb.sheetnames
-                safe_idx = max(0, min(page_idx, len(sheets) - 1))
-                s_name = sheets[safe_idx]
-                ws = wb[s_name]
-                rows_txt = []
-                for r in list(ws.iter_rows(values_only=True))[:22]:
-                    vals = [str(c) if c is not None else "" for c in r]
-                    if any(vals):
-                        rows_txt.append(" | ".join(vals[:8]))
-                wb.close()
-                body = "\n".join(rows_txt) if rows_txt else "Bo'sh jadval varag'i."
-                render_text_slide_webp(f"{topic_title} — {s_name}", body, filename, safe_idx + 1, max(1, len(sheets)))
-                return get_mem_image_lru(filename)
-
-            fname = deck.get("file_name") or topic_title
-            render_text_slide_webp(topic_title, f"Fayl: {fname}\nFormat: {actual_ext}", filename)
-            return get_mem_image_lru(filename)
-        except Exception as e:
-            print(f"[On-demand page render error msg_id={msg_id}, file={filename}]: {e}")
-            return None
-
-
-def warm_neighbor_pages_async(msg_id: int, page_idx: int, include_current: bool = False):
-    """Tanlangan sahifa va uning -1, +1, +2 qo'shni sahifalarini fonda tayyorlab turadi."""
+def warm_requested_lesson_async(msg_id: int, priority_idx: int = 0):
+    """
+    Talaba so'ragan darsni birinchi sahifadan boshlab zudlik bilan keshga tayyorlaydi.
+    """
     deck = get_deck_by_msg_id(msg_id)
     if not deck:
         return
@@ -1331,81 +1546,34 @@ def warm_neighbor_pages_async(msg_id: int, page_idx: int, include_current: bool 
     if not slides:
         return
 
-    deltas = (0, 1, 2, -1) if include_current else (1, 2, -1)
-    targets = []
-    for delta in deltas:
-        ni = page_idx + delta
-        if 0 <= ni < len(slides):
-            img_name = slides[ni].get("image")
-            if img_name and not has_mem_image(img_name):
-                targets.append(img_name)
-
-    if not targets:
-        return
+    with warming_lock:
+        if msg_id in warming_lessons:
+            return
+        warming_lessons.add(msg_id)
 
     def _bg():
-        for img_name in targets:
-            try:
-                render_single_page_on_demand(msg_id, img_name)
-            except Exception:
-                pass
+        try:
+            total = len(slides)
+            p0 = max(0, min(priority_idx, total - 1))
+            order = [p0]
+            for idx in range(total):
+                if idx != p0:
+                    order.append(idx)
+
+            # Birinchi 20 ta sahifani zudlik bilan RAM keshga tayyorlab qo'yish
+            for idx in order[:20]:
+                img_name = slides[idx].get("image")
+                if img_name and not has_mem_image(img_name):
+                    render_single_page_on_demand(msg_id, img_name)
+                    time.sleep(0.015)
+            gc.collect()
+        except Exception as e:
+            print(f"[Warm lesson error msg_id={msg_id}]: {e}")
+        finally:
+            with warming_lock:
+                warming_lessons.discard(msg_id)
 
     threading.Thread(target=_bg, daemon=True).start()
-
-
-def preload_180_slides_bg():
-    """
-    Serverga MAX_RAM_IMAGES (180 ta) gacha sahifalarni round-robin tartibda
-    oldindan yuklab tayyor holatga keltiradi.
-    """
-    global preload_in_progress
-    with preload_lock:
-        if preload_in_progress:
-            return
-        preload_in_progress = True
-
-    try:
-        decks = load_decks()
-        if not decks:
-            return
-
-        if get_mem_image_count() >= MAX_RAM_IMAGES:
-            return
-
-        # Round-robin: har bir darsning 1-betidan boshlab navbatma-navbat 180 tagacha tayyorlash
-        max_len = max((len(d.get("slides", [])) for d in decks), default=0)
-        loaded_now = 0
-
-        for slide_idx in range(max_len):
-            if get_mem_image_count() >= MAX_RAM_IMAGES:
-                break
-            for d in load_decks():
-                if get_mem_image_count() >= MAX_RAM_IMAGES:
-                    break
-                msg_id = int(d.get("msg_id", 0))
-                slides = d.get("slides", [])
-                if msg_id <= 0 or slide_idx >= len(slides):
-                    continue
-                img_name = slides[slide_idx].get("image")
-                if not img_name or has_mem_image(img_name):
-                    continue
-                res = render_single_page_on_demand(msg_id, img_name)
-                if res is not None:
-                    loaded_now += 1
-                    time.sleep(0.04)
-
-        print(f"[Server Preload OK]: RAM keshda {get_mem_image_count()} / {MAX_RAM_IMAGES} ta sahifa tayyor (+{loaded_now} yangi).")
-    except Exception as e:
-        print(f"[Server Preload error]: {e}")
-    finally:
-        with preload_lock:
-            preload_in_progress = False
-
-
-def trigger_preload_180():
-    if get_mem_image_count() >= MAX_RAM_IMAGES:
-        return
-    threading.Thread(target=preload_180_slides_bg, daemon=True).start()
 
 
 def add_slides_to_topic(
@@ -1475,7 +1643,6 @@ def add_slides_to_topic(
             save_state(st, sync_cloud=False)
 
     schedule_channel2_sync()
-    trigger_preload_180()
     with mem_lock:
         for d in MEM_DECKS:
             if int(d.get("msg_id", 0)) == int(msg_id):
@@ -1499,7 +1666,7 @@ WEB_TEMPLATE = """<!doctype html>
     @media print {
       body { display: none !important; }
     }
-    h1 { font-size: 21px; margin: 0 0 6px; }
+    h1 { font-size: 20px; margin: 0 0 6px; }
     .sub { color: #94a3b8; font-size: 14px; margin-bottom: 14px; }
     .action-bar {
       display: flex; flex-wrap: wrap; align-items: center;
@@ -1510,7 +1677,7 @@ WEB_TEMPLATE = """<!doctype html>
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       padding: 9px 14px; border-radius: 10px; border: 1px solid #475569;
       background: #1e293b; color: #f8fafc; text-decoration: none;
-      font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s;
+      font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s, opacity .15s;
     }
     .web-btn:hover { background: #334155; }
     .web-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
@@ -1529,17 +1696,21 @@ WEB_TEMPLATE = """<!doctype html>
       display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px;
       border-radius: 6px; background: #334155; color: #93c5fd; margin-left: 6px; text-transform: uppercase;
     }
+    .cached-lesson-badge {
+      display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px;
+      border-radius: 6px; background: #0f3d3e; border: 1px solid #14b8a6; color: #5eead4; margin-left: 6px;
+    }
     .lesson-meta { color: #94a3b8; font-size: 13px; margin-top: 4px; }
     .num-btns { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
     .num-btn {
       display: inline-flex; align-items: center; justify-content: center;
       min-width: 38px; height: 38px; padding: 0 11px; border-radius: 9px;
       background: #2563eb; color: #fff; text-decoration: none; font-weight: 700;
-      border: none; cursor: pointer; transition: background .12s;
+      border: 2px solid transparent; cursor: pointer; transition: background .12s, border-color .12s;
     }
     .num-btn:hover { background: #1d4ed8; }
-    .num-btn.cached { background: #0f766e; }
-    .num-btn.active { background: #16a34a; box-shadow: 0 0 0 2px #86efac; }
+    .num-btn.cached { background: #1e3a8a; border-bottom: 3px solid #38bdf8; }
+    .num-btn.active { background: #16a34a !important; border-color: #86efac !important; box-shadow: 0 0 0 2px rgba(134, 239, 172, 0.45); }
     .admin-del-row { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
     .admin-deck-footer {
       margin-top: 16px; padding-top: 14px; border-top: 1px solid #334155;
@@ -1559,8 +1730,8 @@ WEB_TEMPLATE = """<!doctype html>
     .loader-pill {
       position: absolute;
       top: 10px; right: 10px; z-index: 12;
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid #334155;
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid #38bdf8;
       color: #93c5fd;
       font-size: 12px; font-weight: 600;
       padding: 5px 11px; border-radius: 999px;
@@ -1620,23 +1791,24 @@ WEB_TEMPLATE = """<!doctype html>
     <div class="action-bar">
       <div>
         <h1>📚 Darslar</h1>
-        <div class="sub" style="margin-bottom:0;">Dars yoki sahifani tanlang</div>
+        <div class="sub" style="margin-bottom:0;" id="homeSubText">Bitta bosishda ochiladi • 2 tagacha dars telefon xotirasida saqlanadi</div>
       </div>
       <div class="btn-group">
-        <button type="button" class="web-btn" onclick="location.reload()">🔄 Yangilash</button>
+        <button type="button" class="web-btn primary" id="homeRefreshBtn" onclick="refreshHomePage()">🔄 Yangilash</button>
         <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga qaytish</button>
       </div>
     </div>
-    <div class="card">
+    <div class="card" id="homeDecksCard">
       {% if decks %}
         {% for d in decks %}
           {% set idx = loop.index0 %}
           {% set count = d.slides|length %}
-          <div class="lesson-row" id="lesson-row-{{ d.msg_id }}">
+          <div class="lesson-row" id="lesson-row-{{ d.msg_id }}" data-mid="{{ d.msg_id }}">
             <div style="flex:1; min-width:220px;">
               <a class="topic-link" href="/deck/{{ d.msg_id }}?page=0&t={{ token }}">
                 {{ idx + 1 }}. {{ d.title }}
                 {% if d.doc_type %}<span class="badge">{{ d.doc_type }}</span>{% endif %}
+                <span class="cached-lesson-badge" id="cached-badge-{{ d.msg_id }}" style="display:none;">⚡ Keshda tayyor</span>
               </a>
               <div class="lesson-meta">Sahifalar soni: {{ count }} ta</div>
               {% if is_admin %}
@@ -1658,6 +1830,49 @@ WEB_TEMPLATE = """<!doctype html>
         <p>Hali faol darslar yuklanmagan.</p>
       {% endif %}
     </div>
+    <script>
+      const HOME_TOKEN = {{ token | tojson }};
+      async function markCachedLessonsOnHome() {
+        if (!window.indexedDB) return;
+        try {
+          const req = indexedDB.open('avangard_phone_cache_v2', 1);
+          req.onsuccess = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains('lessons')) return;
+            const tx = db.transaction('lessons', 'readonly');
+            const getAll = tx.objectStore('lessons').getAll();
+            getAll.onsuccess = () => {
+              const items = getAll.result || [];
+              items.forEach((item) => {
+                const badge = document.getElementById('cached-badge-' + item.msg_id);
+                if (badge) badge.style.display = 'inline-block';
+              });
+            };
+          };
+        } catch (e) {}
+      }
+
+      async function refreshHomePage() {
+        const btn = document.getElementById('homeRefreshBtn');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = '⏳ Yangilanmoqda...';
+        }
+        try {
+          const res = await fetch('/api/decks?t=' + encodeURIComponent(HOME_TOKEN) + '&_ts=' + Date.now(), {
+            cache: 'no-store',
+            credentials: 'same-origin'
+          });
+          if (res.ok) {
+            window.location.replace('/?t=' + encodeURIComponent(HOME_TOKEN) + '&_r=' + Date.now());
+            return;
+          }
+        } catch (e) {}
+        window.location.reload();
+      }
+
+      markCachedLessonsOnHome();
+    </script>
   {% else %}
     <div class="action-bar">
       <div class="btn-group">
@@ -1668,7 +1883,7 @@ WEB_TEMPLATE = """<!doctype html>
         <button type="button" class="web-btn" onclick="goPage(SLIDES.length - 1)">⏭ Oxirgi bet</button>
       </div>
       <div class="btn-group">
-        <button type="button" class="web-btn" id="prefetchAllBtn" onclick="prefetchAllToPhone()">📥 Hammasini keshga yuklash ({{ total }} bet)</button>
+        <button type="button" class="web-btn" id="lessonRefreshBtn" onclick="refreshCurrentLesson()">🔄 Yangilash</button>
         <button type="button" class="web-btn primary" onclick="toggleFullscreen()">⛶ Kattalashtirish</button>
         <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga qaytish</button>
       </div>
@@ -1676,7 +1891,7 @@ WEB_TEMPLATE = """<!doctype html>
     <div class="card">
       <div class="status-row">
         <div class="id-pill">🛡 Himoyalangan ko'rish • ID: {{ user_uid }}</div>
-        <div class="cache-pill" id="cacheStatus">⚡ Server va telefon xotirasi tayyor</div>
+        <div class="cache-pill" id="cacheStatus">⚡ Telefon keshiga yuklanmoqda...</div>
       </div>
       <h1 id="headTitle">{{ deck.title }} — Sahifa {{ page_idx + 1 }} / {{ total }}</h1>
       <div class="num-btns" id="numBtns" style="margin-bottom: 14px;">
@@ -1685,10 +1900,10 @@ WEB_TEMPLATE = """<!doctype html>
         {% endfor %}
       </div>
       <div class="slide-stage" id="slideStage">
-        <div class="loader-pill" id="loaderPill">Sahifa yuklanmoqda...</div>
+        <div class="loader-pill" id="loaderPill">Sahifa ochilmoqda...</div>
         <div class="stage-error" id="stageError">
           <div id="stageErrorMsg">Sahifani yuklashda muammo yuz berdi.</div>
-          <button type="button" class="web-btn primary" onclick="goPage(curIdx)">🔄 Qayta yuklash</button>
+          <button type="button" class="web-btn primary" onclick="retryCurrentPage()">🔄 Qayta yuklash</button>
         </div>
         <canvas id="slideCanvas" class="viewer-canvas"></canvas>
       </div>
@@ -1708,18 +1923,23 @@ WEB_TEMPLATE = """<!doctype html>
     </div>
     <script>
       const DECK_TITLE = {{ deck.title | tojson }};
-      const DECK_MSG_ID = {{ deck.msg_id | tojson }};
+      const DECK_MSG_ID = Number({{ deck.msg_id | tojson }});
       const SLIDES = {{ deck.slides | tojson }};
       const TOKEN = {{ token | tojson }};
       const USER_UID = {{ user_uid | tojson }};
-      let curIdx = {{ page_idx }};
+      let curIdx = Number({{ page_idx }});
+      let navSeq = 0;
+      let autoCacheGeneration = 0;
+
       const memBlobCache = {};
+      const bitmapCache = {};
       const inflight = {};
 
-      // ===== 1. TELEFON XOTIRASI (IndexedDB — 120 ta sahifagacha saqlanadi) =====
-      const DB_NAME = 'lesson_client_cache_v1';
-      const STORE_NAME = 'slides';
-      const MAX_PHONE_ITEMS = 120;
+      // ===== 1. TELEFON XOTIRASI (IndexedDB — 2 TA TO'LIQ DARSGACHA AVTO-SAQLASH) =====
+      const DB_NAME = 'avangard_phone_cache_v2';
+      const SLIDES_STORE = 'slides';
+      const LESSONS_STORE = 'lessons';
+      const MAX_PHONE_LESSONS = 2;
       let dbPromise = null;
 
       function openPhoneDB() {
@@ -1730,9 +1950,12 @@ WEB_TEMPLATE = """<!doctype html>
             const req = indexedDB.open(DB_NAME, 1);
             req.onupgradeneeded = (e) => {
               const db = e.target.result;
-              if (!db.objectStoreNames.contains(STORE_NAME)) {
-                const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-                st.createIndex('ts', 'ts', { unique: false });
+              if (!db.objectStoreNames.contains(SLIDES_STORE)) {
+                const st = db.createObjectStore(SLIDES_STORE, { keyPath: 'key' });
+                st.createIndex('msg_id', 'msg_id', { unique: false });
+              }
+              if (!db.objectStoreNames.contains(LESSONS_STORE)) {
+                db.createObjectStore(LESSONS_STORE, { keyPath: 'msg_id' });
               }
             };
             req.onsuccess = () => resolve(req.result);
@@ -1744,14 +1967,90 @@ WEB_TEMPLATE = """<!doctype html>
         return dbPromise;
       }
 
+      async function enforceMaxTwoLessonsInDB(currentMsgId, title, totalCount) {
+        const db = await openPhoneDB();
+        if (!db) return;
+        return new Promise((resolve) => {
+          try {
+            const tx = db.transaction([LESSONS_STORE, SLIDES_STORE], 'readwrite');
+            const lessonsStore = tx.objectStore(LESSONS_STORE);
+            const slidesStore = tx.objectStore(SLIDES_STORE);
+            const msgIdx = slidesStore.index('msg_id');
+
+            lessonsStore.put({
+              msg_id: Number(currentMsgId),
+              title: title,
+              total: Number(totalCount),
+              updated_at: Date.now()
+            });
+
+            const getAllReq = lessonsStore.getAll();
+            getAllReq.onsuccess = () => {
+              const allLessons = (getAllReq.result || []).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+              if (allLessons.length > MAX_PHONE_LESSONS) {
+                const toEvict = allLessons.slice(MAX_PHONE_LESSONS);
+                toEvict.forEach((oldLesson) => {
+                  const oldId = Number(oldLesson.msg_id);
+                  lessonsStore.delete(oldId);
+                  const cursorReq = msgIdx.openKeyCursor(IDBKeyRange.only(oldId));
+                  cursorReq.onsuccess = (ev) => {
+                    const cur = ev.target.result;
+                    if (cur) {
+                      slidesStore.delete(cur.primaryKey);
+                      cur.continue();
+                    }
+                  };
+                });
+              }
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch (e) {
+            resolve();
+          }
+        });
+      }
+
+      async function clearLessonFromPhoneDB(msgId) {
+        for (let i = 0; i < SLIDES.length; i++) {
+          const k = msgId + ':' + SLIDES[i].image;
+          delete memBlobCache[k];
+          if (bitmapCache[k] && typeof bitmapCache[k].close === 'function') {
+            try { bitmapCache[k].close(); } catch (e) {}
+          }
+          delete bitmapCache[k];
+        }
+        const db = await openPhoneDB();
+        if (!db) return;
+        return new Promise((resolve) => {
+          try {
+            const tx = db.transaction([LESSONS_STORE, SLIDES_STORE], 'readwrite');
+            tx.objectStore(LESSONS_STORE).delete(Number(msgId));
+            const msgIdx = tx.objectStore(SLIDES_STORE).index('msg_id');
+            const cursorReq = msgIdx.openKeyCursor(IDBKeyRange.only(Number(msgId)));
+            cursorReq.onsuccess = (ev) => {
+              const cur = ev.target.result;
+              if (cur) {
+                tx.objectStore(SLIDES_STORE).delete(cur.primaryKey);
+                cur.continue();
+              }
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch (e) {
+            resolve();
+          }
+        });
+      }
+
       async function getFromPhoneDB(key) {
         if (memBlobCache[key]) return memBlobCache[key];
         const db = await openPhoneDB();
         if (!db) return null;
         return new Promise((resolve) => {
           try {
-            const tx = db.transaction(STORE_NAME, 'readonly');
-            const req = tx.objectStore(STORE_NAME).get(key);
+            const tx = db.transaction(SLIDES_STORE, 'readonly');
+            const req = tx.objectStore(SLIDES_STORE).get(key);
             req.onsuccess = () => {
               const rec = req.result;
               if (rec && rec.blob) {
@@ -1768,32 +2067,31 @@ WEB_TEMPLATE = """<!doctype html>
         });
       }
 
-      async function putToPhoneDB(key, blob) {
-        memBlobCache[key] = blob;
+      async function putSlidesBatchToPhoneDB(items) {
+        if (!items || !items.length) return;
+        for (const it of items) {
+          memBlobCache[it.key] = it.blob;
+        }
         const db = await openPhoneDB();
         if (!db) return;
-        try {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          store.put({ key: key, blob: blob, ts: Date.now() });
-          const countReq = store.count();
-          countReq.onsuccess = () => {
-            if (countReq.result > MAX_PHONE_ITEMS) {
-              const idx = store.index('ts');
-              const cur = idx.openCursor();
-              let deleted = 0;
-              const toDel = countReq.result - MAX_PHONE_ITEMS;
-              cur.onsuccess = (ev) => {
-                const cursor = ev.target.result;
-                if (cursor && deleted < toDel) {
-                  store.delete(cursor.primaryKey);
-                  deleted++;
-                  cursor.continue();
-                }
-              };
+        return new Promise((resolve) => {
+          try {
+            const tx = db.transaction(SLIDES_STORE, 'readwrite');
+            const store = tx.objectStore(SLIDES_STORE);
+            for (const it of items) {
+              store.put({
+                key: it.key,
+                msg_id: Number(DECK_MSG_ID),
+                page_idx: Number(it.page_idx),
+                blob: it.blob
+              });
             }
-          };
-        } catch (e) {}
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch (e) {
+            resolve();
+          }
+        });
       }
 
       function markCachedButton(idx) {
@@ -1803,80 +2101,104 @@ WEB_TEMPLATE = """<!doctype html>
         }
       }
 
-      async function highlightCachedButtons() {
+      function updateCacheProgressPill() {
+        let cachedCount = 0;
+        for (let i = 0; i < SLIDES.length; i++) {
+          if (memBlobCache[DECK_MSG_ID + ':' + SLIDES[i].image]) {
+            cachedCount++;
+          }
+        }
+        const el = document.getElementById('cacheStatus');
+        if (!el) return;
+        if (cachedCount >= SLIDES.length && SLIDES.length > 0) {
+          el.textContent = '✅ To\'liq dars telefon xotirasida (' + cachedCount + '/' + SLIDES.length + ' bet)';
+        } else {
+          el.textContent = '⚡ Telefon keshiga yuklanmoqda: ' + cachedCount + ' / ' + SLIDES.length + ' bet';
+        }
+      }
+
+      async function loadExistingLessonCacheState() {
         for (let i = 0; i < SLIDES.length; i++) {
           const key = DECK_MSG_ID + ':' + SLIDES[i].image;
           const b = await getFromPhoneDB(key);
           if (b) markCachedButton(i);
         }
+        updateCacheProgressPill();
       }
 
-      function imgUrl(fname) {
-        return '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
+      function imgUrl(fname, bypassCache) {
+        let u = '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
+        if (bypassCache) u += '&_ts=' + Date.now();
+        return u;
       }
 
-      async function fetchWithRetry(url, retries = 1) {
+      async function fetchWithTimeout(url, timeoutMs, options) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const opts = Object.assign({ credentials: 'same-origin', signal: controller.signal }, options || {});
+          return await fetch(url, opts);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      async function fetchWithRetry(url, retries, timeoutMs) {
         for (let attempt = 0; attempt <= retries; attempt++) {
           try {
-            const resp = await fetch(url, { credentials: 'same-origin' });
+            const resp = await fetchWithTimeout(url, timeoutMs || 10000);
             if (resp.ok || resp.status === 429 || resp.status === 403 || resp.status === 404) {
               return resp;
             }
           } catch (e) {
             if (attempt >= retries) throw e;
           }
-          await new Promise((r) => setTimeout(r, 700));
+          await new Promise((r) => setTimeout(r, 450));
         }
         return null;
       }
 
-      async function fetchSlideBlob(idx, updateBadge) {
+      async function fetchSlideBlob(idx, bypassCache) {
         if (idx < 0 || idx >= SLIDES.length) return { blob: null, error: 'Noto\'g\'ri sahifa' };
         const fname = SLIDES[idx].image;
         const cacheKey = DECK_MSG_ID + ':' + fname;
 
-        const cached = await getFromPhoneDB(cacheKey);
-        if (cached) {
-          markCachedButton(idx);
-          if (updateBadge) {
-            document.getElementById('cacheStatus').textContent = '⚡ Telefon xotirasidan ochildi (0 KB trafik)';
+        if (!bypassCache) {
+          const cached = await getFromPhoneDB(cacheKey);
+          if (cached) {
+            markCachedButton(idx);
+            return { blob: cached, error: '' };
           }
-          return { blob: cached, error: '' };
         }
 
         if (inflight[cacheKey]) return inflight[cacheKey];
 
         inflight[cacheKey] = (async () => {
           try {
-            const resp = await fetchWithRetry(imgUrl(fname), 1);
+            const resp = await fetchWithRetry(imgUrl(fname, bypassCache), 2, 10000);
             if (!resp) {
               return { blob: null, error: 'Server javob bermadi. Qayta urinib ko\'ring.' };
             }
             if (resp.status === 429) {
               const errMsg = await resp.text();
-              if (updateBadge) {
-                document.getElementById('cacheStatus').textContent = '⚠️ ' + (errMsg || 'Kunlik limit tugadi');
-              }
               return { blob: null, error: errMsg || 'Kunlik sahifa limiti tugadi.' };
             }
             if (resp.status === 403) {
               return { blob: null, error: 'Kirish rad etildi. Botdan qayta oching.' };
             }
             if (!resp.ok) {
-              return { blob: null, error: 'Sahifa topilmadi yoki hali tayyorlanmoqda (' + resp.status + ').' };
+              return { blob: null, error: 'Sahifa tayyorlanmoqda (' + resp.status + '). Qayta bosing.' };
             }
             const blob = await resp.blob();
             if (!blob || blob.size === 0) {
               return { blob: null, error: 'Bo\'sh tasvir keldi.' };
             }
-            await putToPhoneDB(cacheKey, blob);
+            await putSlidesBatchToPhoneDB([{ key: cacheKey, page_idx: idx, blob: blob }]);
             markCachedButton(idx);
-            if (updateBadge) {
-              document.getElementById('cacheStatus').textContent = '📥 Serverdan ochildi va telefon keshiga saqlandi';
-            }
+            updateCacheProgressPill();
             return { blob: blob, error: '' };
           } catch (e) {
-            return { blob: null, error: 'Internet aloqasi uzildi. Qayta yuklashni bosing.' };
+            return { blob: null, error: 'Tarmoq sekinlashdi. Qayta yuklashni bosing.' };
           } finally {
             delete inflight[cacheKey];
           }
@@ -1885,8 +2207,58 @@ WEB_TEMPLATE = """<!doctype html>
         return inflight[cacheKey];
       }
 
-      // ===== 2. BARCHA MOBIL WEBVIEW UCHUN UNIVERSAL CANVAS CHIZISH + WATERMARK =====
-      function decodeBlobToImage(blob) {
+      // ===== 2. TELEFON RESURSI ORQALI TEZKOR DEKODLASH + GPU WATERMARK STAMP =====
+      let cachedWmCanvas = null;
+      let cachedWmKey = '';
+
+      function getWatermarkLayer(w, h) {
+        const key = w + 'x' + h + ':' + USER_UID;
+        if (cachedWmCanvas && cachedWmKey === key) return cachedWmCanvas;
+
+        const wm = document.createElement('canvas');
+        wm.width = w;
+        wm.height = h;
+        const wctx = wm.getContext('2d');
+
+        const fontSize = Math.max(22, Math.round(w / 29));
+        wctx.font = '800 ' + fontSize + 'px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+        wctx.textAlign = 'center';
+        wctx.textBaseline = 'middle';
+        wctx.fillStyle = 'rgba(220, 38, 38, 0.28)';
+        wctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+        wctx.lineWidth = Math.max(2, Math.round(fontSize / 14));
+
+        const stepX = Math.max(250, Math.round(w / 3.1));
+        const stepY = Math.max(175, Math.round(h / 4.2));
+        const label = 'ID:' + USER_UID;
+
+        let rowIdx = 0;
+        for (let y = stepY * 0.45; y < h + stepY * 0.45; y += stepY) {
+          const rowShift = (rowIdx % 2 === 1) ? (stepX * 0.5) : 0;
+          for (let x = (stepX * 0.35) - stepX + rowShift; x < w + stepX; x += stepX) {
+            wctx.save();
+            wctx.translate(x, y);
+            wctx.rotate(-22 * Math.PI / 180);
+            wctx.strokeText(label, 0, 0);
+            wctx.fillText(label, 0, 0);
+            wctx.restore();
+          }
+          rowIdx++;
+        }
+        cachedWmCanvas = wm;
+        cachedWmKey = key;
+        return wm;
+      }
+
+      async function getDecodedDrawable(cacheKey, blob) {
+        if (bitmapCache[cacheKey]) return bitmapCache[cacheKey];
+        if (typeof createImageBitmap === 'function') {
+          try {
+            const bmp = await createImageBitmap(blob);
+            bitmapCache[cacheKey] = bmp;
+            return bmp;
+          } catch (e) {}
+        }
         return new Promise((resolve, reject) => {
           const objUrl = URL.createObjectURL(blob);
           const img = new Image();
@@ -1902,60 +2274,42 @@ WEB_TEMPLATE = """<!doctype html>
         });
       }
 
-      function renderCanvasFromImage(img) {
+      function renderCanvasFromDrawable(drawable) {
         const canvas = document.getElementById('slideCanvas');
-        if (!canvas || !img) return;
-        const ctx = canvas.getContext('2d');
-        const w = img.naturalWidth || img.width || 1280;
-        const h = img.naturalHeight || img.height || 720;
+        if (!canvas || !drawable) return;
+        const ctx = canvas.getContext('2d', { alpha: false });
+        const w = drawable.naturalWidth || drawable.width || 1160;
+        const h = drawable.naturalHeight || drawable.height || 652;
 
         if (canvas.width !== w || canvas.height !== h) {
           canvas.width = w;
           canvas.height = h;
         }
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        ctx.drawImage(drawable, 0, 0, canvas.width, canvas.height);
+        const wmLayer = getWatermarkLayer(canvas.width, canvas.height);
+        ctx.drawImage(wmLayer, 0, 0);
+      }
 
-        ctx.save();
-        const fontSize = Math.max(24, Math.round(canvas.width / 29));
-        ctx.font = '800 ' + fontSize + 'px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
+      async function drawBlobToCanvas(cacheKey, blob) {
+        const drawable = await getDecodedDrawable(cacheKey, blob);
+        renderCanvasFromDrawable(drawable);
+      }
 
-        ctx.fillStyle = 'rgba(220, 38, 38, 0.28)';
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
-        ctx.lineWidth = Math.max(2, Math.round(fontSize / 14));
-
-        const stepX = Math.max(260, Math.round(canvas.width / 3.1));
-        const stepY = Math.max(185, Math.round(canvas.height / 4.2));
-        const label = 'ID:' + USER_UID;
-
-        let rowIdx = 0;
-        for (let y = stepY * 0.45; y < canvas.height + stepY * 0.45; y += stepY) {
-          const rowShift = (rowIdx % 2 === 1) ? (stepX * 0.5) : 0;
-          for (let x = (stepX * 0.35) - stepX + rowShift; x < canvas.width + stepX; x += stepX) {
-            ctx.save();
-            ctx.translate(x, y);
-            ctx.rotate(-22 * Math.PI / 180);
-            ctx.strokeText(label, 0, 0);
-            ctx.fillText(label, 0, 0);
-            ctx.restore();
-          }
-          rowIdx++;
+      function preDecodeNeighbor(idx) {
+        if (idx < 0 || idx >= SLIDES.length) return;
+        const key = DECK_MSG_ID + ':' + SLIDES[idx].image;
+        const blob = memBlobCache[key];
+        if (blob && !bitmapCache[key] && typeof createImageBitmap === 'function') {
+          createImageBitmap(blob).then((bmp) => { bitmapCache[key] = bmp; }).catch(() => {});
         }
-        ctx.restore();
       }
 
-      async function drawBlobToCanvas(blob) {
-        const img = await decodeBlobToImage(blob);
-        renderCanvasFromImage(img);
-      }
-
-      // ===== 3. TANLANGAN SAHIFA HAMDA -1, +1, +2 SAHIFALARNI OCHISH =====
-      async function goPage(idx) {
+      // ===== 3. TEZKOR SAHIFA OCHISH =====
+      async function goPage(idx, bypassCache) {
         if (!SLIDES || SLIDES.length === 0) return;
         if (idx < 0 || idx >= SLIDES.length) return;
         curIdx = idx;
+        const seq = ++navSeq;
         const s = SLIDES[curIdx];
         const loader = document.getElementById('loaderPill');
         const errBox = document.getElementById('stageError');
@@ -1974,63 +2328,170 @@ WEB_TEMPLATE = """<!doctype html>
         history.replaceState(null, '', q);
 
         errBox.style.display = 'none';
+        const cacheKey = DECK_MSG_ID + ':' + s.image;
+
+        // Agar telefon xotirasida tayyor bo'lsa, spinner ko'rsatmasdan darhol chizish
+        if (!bypassCache && memBlobCache[cacheKey]) {
+          try {
+            await drawBlobToCanvas(cacheKey, memBlobCache[cacheKey]);
+            loader.style.display = 'none';
+            preDecodeNeighbor(curIdx + 1);
+            preDecodeNeighbor(curIdx - 1);
+            return;
+          } catch (e) {}
+        }
+
         loader.style.display = 'block';
 
         try {
-          const res = await fetchSlideBlob(curIdx, true);
-          if (curIdx !== idx) return;
+          const res = await fetchSlideBlob(curIdx, Boolean(bypassCache));
+          if (seq !== navSeq) return;
           if (res && res.blob) {
-            await drawBlobToCanvas(res.blob);
+            await drawBlobToCanvas(cacheKey, res.blob);
+            preDecodeNeighbor(curIdx + 1);
+            preDecodeNeighbor(curIdx - 1);
           } else {
             errMsgEl.textContent = (res && res.error) ? res.error : 'Sahifani yuklashda muammo yuz berdi.';
             errBox.style.display = 'flex';
           }
         } catch (e) {
-          if (curIdx === idx) {
+          if (seq === navSeq) {
             errMsgEl.textContent = 'Sahifani chizishda xatolik yuz berdi. Qayta yuklashni bosing.';
             errBox.style.display = 'flex';
           }
         } finally {
-          if (curIdx === idx) {
+          if (seq === navSeq) {
             loader.style.display = 'none';
           }
         }
-
-        // Qo'shni sahifalarni fonda yuklab qo'yish
-        fetchSlideBlob(curIdx + 1, false);
-        fetchSlideBlob(curIdx + 2, false);
-        fetchSlideBlob(curIdx - 1, false);
       }
 
-      // ===== 4. HAMMA SAHIFALARNI TELEFON KESHIGA YUKLAB OLISH =====
-      async function prefetchAllToPhone() {
-        const btn = document.getElementById('prefetchAllBtn');
-        btn.disabled = true;
-        let loaded = 0;
-        let failed = false;
+      function retryCurrentPage() {
+        goPage(curIdx, true);
+      }
 
-        let nextIndex = 0;
-        async function worker() {
-          while (nextIndex < SLIDES.length && !failed) {
-            const i = nextIndex++;
-            const res = await fetchSlideBlob(i, false);
-            if (!res || !res.blob) {
-              failed = true;
-              return;
+      // ===== 4. SO'RALGAN DARSNI AVTOMATIK TELEFON KESHIGA YUKLASH (BINAR PAKETLAR ORQALI) =====
+      function unpackBinaryChunk(arrayBuffer) {
+        const view = new DataView(arrayBuffer);
+        if (arrayBuffer.byteLength < 4) return [];
+        const count = view.getUint32(0, true);
+        let offset = 4;
+        const unpacked = [];
+        for (let i = 0; i < count; i++) {
+          if (offset + 8 > arrayBuffer.byteLength) break;
+          const pageIdx = view.getUint32(offset, true);
+          const byteLen = view.getUint32(offset + 4, true);
+          offset += 8;
+          if (offset + byteLen > arrayBuffer.byteLength) break;
+          const slice = arrayBuffer.slice(offset, offset + byteLen);
+          offset += byteLen;
+          unpacked.push({
+            page_idx: pageIdx,
+            blob: new Blob([slice], { type: 'image/webp' })
+          });
+        }
+        return unpacked;
+      }
+
+      async function autoCacheFullLessonToPhone(genId) {
+        await enforceMaxTwoLessonsInDB(DECK_MSG_ID, DECK_TITLE, SLIDES.length);
+        await loadExistingLessonCacheState();
+
+        // Qo'shni sahifalarni birinchi bo'lib tayyorlash
+        if (curIdx + 1 < SLIDES.length) fetchSlideBlob(curIdx + 1, false);
+        if (curIdx + 2 < SLIDES.length) fetchSlideBlob(curIdx + 2, false);
+
+        const CHUNK_SIZE = 20;
+        for (let start = 0; start < SLIDES.length; start += CHUNK_SIZE) {
+          if (genId !== autoCacheGeneration) return;
+
+          const end = Math.min(SLIDES.length, start + CHUNK_SIZE);
+          let hasMissing = false;
+          for (let i = start; i < end; i++) {
+            const k = DECK_MSG_ID + ':' + SLIDES[i].image;
+            if (!memBlobCache[k]) {
+              const dbBlob = await getFromPhoneDB(k);
+              if (!dbBlob) {
+                hasMissing = true;
+                break;
+              } else {
+                markCachedButton(i);
+              }
             }
-            loaded++;
-            btn.textContent = '📥 Yuklanmoqda: ' + loaded + ' / ' + SLIDES.length;
+          }
+          updateCacheProgressPill();
+          if (!hasMissing) continue;
+
+          try {
+            const url = '/api/deck/' + encodeURIComponent(DECK_MSG_ID) +
+              '/chunk?start=' + start + '&count=' + (end - start) +
+              (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
+            const resp = await fetchWithTimeout(url, 22000);
+            if (genId !== autoCacheGeneration) return;
+            if (!resp || !resp.ok) {
+              // Binar paket kechiksa, sahifama-sahifa zaxira yuklash
+              for (let i = start; i < end; i++) {
+                if (genId !== autoCacheGeneration) return;
+                await fetchSlideBlob(i, false);
+              }
+              continue;
+            }
+            const buf = await resp.arrayBuffer();
+            const frames = unpackBinaryChunk(buf);
+            const batch = [];
+            for (const fr of frames) {
+              if (fr.page_idx >= 0 && fr.page_idx < SLIDES.length && fr.blob.size > 0) {
+                const k = DECK_MSG_ID + ':' + SLIDES[fr.page_idx].image;
+                batch.push({ key: k, page_idx: fr.page_idx, blob: fr.blob });
+                markCachedButton(fr.page_idx);
+              }
+            }
+            await putSlidesBatchToPhoneDB(batch);
+            updateCacheProgressPill();
+            preDecodeNeighbor(curIdx + 1);
+            preDecodeNeighbor(curIdx - 1);
+          } catch (e) {
+            for (let i = start; i < end; i++) {
+              if (genId !== autoCacheGeneration) return;
+              await fetchSlideBlob(i, false);
+            }
           }
         }
+        updateCacheProgressPill();
+      }
 
-        await Promise.all([worker(), worker()]);
+      // ===== 5. YANGILASH TUGMASI (KESHNI TOZALAB QAYTA YUKLASH) =====
+      async function refreshCurrentLesson() {
+        const btn = document.getElementById('lessonRefreshBtn');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = '⏳ Yangilanmoqda...';
+        }
+        autoCacheGeneration++;
+        const myGen = autoCacheGeneration;
 
-        if (failed) {
-          btn.textContent = '⚠️ To\'xtatildi (' + loaded + '/' + SLIDES.length + ')';
-          btn.disabled = false;
-        } else {
-          btn.textContent = '✅ Barchasi keshda (' + SLIDES.length + ' bet)';
-          document.getElementById('cacheStatus').textContent = '✅ Barcha ' + SLIDES.length + ' sahifa telefon xotirasida tayyor';
+        try {
+          await clearLessonFromPhoneDB(DECK_MSG_ID);
+          const btns = document.getElementById('numBtns').children;
+          for (let i = 0; i < btns.length; i++) {
+            btns[i].classList.remove('cached');
+          }
+          document.getElementById('cacheStatus').textContent = '🔄 Dars yangilanmoqda...';
+
+          try {
+            await fetchWithTimeout('/api/deck/' + encodeURIComponent(DECK_MSG_ID) + '/refresh?t=' + encodeURIComponent(TOKEN), 8000, {
+              method: 'POST'
+            });
+          } catch (e) {}
+
+          await goPage(curIdx, true);
+          autoCacheFullLessonToPhone(myGen);
+          showToastNotice('✅ Dars va sahifalar yangilandi!');
+        } finally {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = '🔄 Yangilash';
+          }
         }
       }
 
@@ -2056,8 +2517,13 @@ WEB_TEMPLATE = """<!doctype html>
         if (e.key === 'ArrowLeft') goPage(curIdx - 1);
       });
 
-      highlightCachedButtons();
-      goPage(curIdx);
+      // Avval mavjud telefon keshini tekshirib, joriy sahifani darhol ochish va darsni keshga yuklash
+      (async function initViewer() {
+        await loadExistingLessonCacheState();
+        await goPage(curIdx, false);
+        autoCacheGeneration++;
+        autoCacheFullLessonToPhone(autoCacheGeneration);
+      })();
     </script>
   {% endif %}
 </div>
@@ -2075,7 +2541,7 @@ WEB_TEMPLATE = """<!doctype html>
     el.textContent = msg;
     el.style.display = 'block';
     clearTimeout(el._timer);
-    el._timer = setTimeout(() => { el.style.display = 'none'; }, 4000);
+    el._timer = setTimeout(() => { el.style.display = 'none'; }, 3500);
   }
 
   async function executeAdminDelete(btn) {
@@ -2269,6 +2735,101 @@ def web_home():
     return render_template_string(WEB_TEMPLATE, mode="home", decks=decks, token=token, is_admin=is_adm)
 
 
+@app.route("/api/decks")
+def api_decks_list():
+    token = request.args.get("t", "")
+    u, err = authorize_web_user(token)
+    if u is None:
+        return jsonify({"ok": False, "error": err}), 403
+    decks = load_decks()
+    return jsonify({
+        "ok": True,
+        "decks": [
+            {
+                "msg_id": int(d.get("msg_id", 0)),
+                "title": d.get("title", ""),
+                "doc_type": d.get("doc_type", ""),
+                "slides_count": len(d.get("slides", []))
+            }
+            for d in decks
+        ]
+    })
+
+
+@app.route("/api/deck/<int:msg_id>/refresh", methods=["POST", "GET"])
+def api_deck_refresh(msg_id: int):
+    token = request.args.get("t", "")
+    u, err = authorize_web_user(token)
+    if u is None:
+        return jsonify({"ok": False, "error": err}), 403
+    deck = get_deck_by_msg_id(msg_id)
+    if deck is None:
+        return jsonify({"ok": False, "error": "Dars topilmadi"}), 404
+    warm_requested_lesson_async(msg_id, 0)
+    return jsonify({"ok": True, "slides_count": len(deck.get("slides", []))})
+
+
+@app.route("/api/deck/<int:msg_id>/chunk")
+def api_deck_chunk(msg_id: int):
+    """
+    Talaba so'ragan dars sahifalarini C++ bilan paketlangan binar oqimda
+    to'g'ridan-to'g'ri telefonning IndexedDB keshiga yuboradi.
+    """
+    token = request.args.get("t", "")
+    u, err = authorize_web_user(token)
+    if u is None:
+        return "Forbidden", 403
+
+    deck = get_deck_by_msg_id(msg_id)
+    if deck is None:
+        return "Not found", 404
+
+    tg_id = int(u["tg_id"])
+    unlocked = [int(x) for x in u.get("unlocked_decks", [])]
+    if tg_id != ADMIN_ID:
+        if is_red_dot_active() and int(u.get("quota", 2)) <= 2:
+            return "Red button active", 403
+        if int(msg_id) not in unlocked:
+            return "Locked lesson", 403
+
+    slides = deck.get("slides", [])
+    if not slides:
+        return "Empty deck", 404
+
+    try:
+        start = max(0, int(request.args.get("start", "0")))
+    except ValueError:
+        start = 0
+    try:
+        count = max(1, min(30, int(request.args.get("count", "20"))))
+    except ValueError:
+        count = 20
+
+    end = min(len(slides), start + count)
+    if start >= end:
+        return Response(pack_binary_frames([]), mimetype="application/octet-stream")
+
+    allowed, limit_reason = check_img_rate_limit(tg_id, cost=(end - start), is_batch=True)
+    if not allowed:
+        return limit_reason, 429
+
+    frames = []
+    for idx in range(start, end):
+        fname = slides[idx].get("image")
+        if not fname:
+            continue
+        raw = get_mem_image_lru(fname)
+        if raw is None:
+            raw = render_single_page_on_demand(msg_id, fname)
+        if raw:
+            frames.append((idx, raw))
+
+    packed = pack_binary_frames(frames)
+    resp = Response(packed, mimetype="application/octet-stream")
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
+
+
 @app.route("/api/admin/delete_lesson", methods=["POST", "GET"])
 def api_admin_delete_lesson():
     body = request.get_json(silent=True) or {}
@@ -2297,10 +2858,10 @@ def api_admin_delete_lesson():
 def web_health():
     return jsonify({
         "status": "ok",
+        "cpp_accelerated": (_cpp_lib is not None),
         "decks": len(load_decks()),
         "ram_cached_slides": get_mem_image_count(),
         "max_ram_images": MAX_RAM_IMAGES,
-        "preload_running": preload_in_progress,
         "daily_img_limit": DAILY_IMG_LIMIT,
         "channel_id1": CHANNEL_ID1,
         "channel_id2": CHANNEL_ID2
@@ -2361,8 +2922,8 @@ def web_deck(msg_id: int):
         page_idx = 0
     page_idx = max(0, min(page_idx, len(slides) - 1))
 
-    # Joriy sahifa va -1 / +1 / +2 qo'shni sahifalarni fonda tayyorlash
-    warm_neighbor_pages_async(msg_id, page_idx, include_current=True)
+    # Talaba so'ragan darsni fonda keshga tayyorlashni darhol boshlash
+    warm_requested_lesson_async(msg_id, page_idx)
 
     return render_template_string(
         WEB_TEMPLATE,
@@ -2385,7 +2946,7 @@ def web_img(filename: str):
     if u is None:
         return "Forbidden", 403
 
-    allowed, limit_reason = check_img_rate_limit(int(u["tg_id"]))
+    allowed, limit_reason = check_img_rate_limit(int(u["tg_id"]), cost=1, is_batch=False)
     if not allowed:
         return limit_reason, 429
 
@@ -2542,9 +3103,10 @@ def send_lessons_menu(chat_id: int, u: dict):
 
     if int(u["tg_id"]) == ADMIN_ID:
         red_txt = "YONIQ 🔴" if red_on else "O'CHIQ ⚪"
+        cpp_txt = "C++ ON ⚡" if _cpp_lib is not None else "PyMuPDF"
         header = (
             f"👑 **Admin panel • Darslar ro'yxati**\n"
-            f"🆔 ID: `{uid}` | Qizil tugma: **{red_txt}** | Server kesh: **{get_mem_image_count()}/{MAX_RAM_IMAGES} bet**:"
+            f"🆔 ID: `{uid}` | Qizil tugma: **{red_txt}** | Dvigatel: **{cpp_txt}** | RAM kesh: **{get_mem_image_count()}/{MAX_RAM_IMAGES}**:"
         )
     elif red_on and quota <= 2:
         header = (
@@ -2558,7 +3120,7 @@ def send_lessons_menu(chat_id: int, u: dict):
             f"📚 **Darslar ro'yxati**\n"
             f"🆔 Sizning ID: `{uid}`\n"
             f"🔓 Ochilgan darslar: **{unlocked_cnt} / {quota}** (yana **{remain}** ta dars ochish mumkin)\n\n"
-            f"Kerakli darsni tanlang:"
+            f"Kerakli darsni tanlang (bitta bosishda ochiladi va 2 tagacha dars telefoningiz keshiga saqlanadi):"
         )
 
     bot.send_message(
@@ -2578,7 +3140,7 @@ def send_oferta_prompt(chat_id: int, u: dict):
         f"🆔 Sizning shaxsiy ID: `{u['uid']}`\n\n"
         f"Botdan foydalanishdan oldin quyidagi qoidalar bilan tanishib chiqing:\n\n"
         f"1️⃣ **Kunlik sahifa limiti:** Har bir foydalanuvchi 24 soat ichida ko'pi bilan **{DAILY_IMG_LIMIT} ta sahifa** yuklay oladi.\n"
-        f"2️⃣ **Tezkor ishlash va kesh:** O'qilgan sahifalar telefoningiz xotirasiga (120 tagacha) avtomatik saqlanadi — keyingi safar internet sarflamasdan **juda tez** ochiladi va kunlik limitdan olmaydi.\n"
+        f"2️⃣ **Tezkor avto-kesh:** Tanlangan dars (2 tagacha dars) avtomatik telefoningiz xotirasiga saqlanadi — sahifalar internet sarflamasdan **juda tez** ochiladi.\n"
         f"3️⃣ **Shaxsiy ID Watermark va mualliflik himoyasi:** Har bir sahifa ustiga sizning shaxsiy raqamingiz (`ID:{u['uid']}`) tushirilgan. Sahifalarni rasmga (skrinshot) olib tarqatish yoki boshqalarga yuborish aniqlansa, akkauntingiz **umrbod bloklanadi**.\n\n"
         f"Davom etish uchun pastdagi tugmani bosing:"
     )
@@ -2703,7 +3265,7 @@ def btn_my_profile(message):
         f"📚 Ochilgan darslar: **{unlocked_cnt} / {quota}** (qolgan: **{remain} ta dars**)\n"
         f"📄 Bugungi sahifa limiti: {daily_line}\n"
         f"🎟 Promo-kod bo'limi: **{promo_status}**\n\n"
-        f"💡 *Eslatma: Bir marta ochilgan sahifalar telefon keshidan ochiladi va kunlik sahifa limitidan sarflamaydi. Sahifalardagi `ID:{u['uid']}` belgisini rasmga olib tarqatish bloklanishga olib keladi.*",
+        f"💡 *Eslatma: Tanlangan dars (2 tagacha dars) avtomatik telefon keshiga saqlanadi va qayta ochilganda internet sarflamaydi. Sahifalardagi `ID:{u['uid']}` belgisini rasmga olib tarqatish bloklanishga olib keladi.*",
         parse_mode="Markdown"
     )
 
@@ -2742,17 +3304,16 @@ def is_admin(message) -> bool:
 def cmd_sync_channel(message):
     if not is_admin(message):
         return
-    bot.send_message(message.chat.id, "⏳ Kanallar bilan sinxronlash va 180 ta sahifani tayyorlash boshlandi...")
+    bot.send_message(message.chat.id, "⏳ Kanallar bilan sinxronlash boshlandi...")
     removed = verify_channel_posts_alive()
     sync_backup_to_channel2()
-    trigger_preload_180()
     decks = load_decks()
     bot.send_message(
         message.chat.id,
         f"🔄 **Kanallar bilan sinxronlandi!**\n"
         f"🗑 O'chirilgan darslar: **{removed} ta**\n"
         f"📚 Faol darslar: **{len(decks)} ta**\n"
-        f"🧠 Server RAM kesh: **{get_mem_image_count()} / {MAX_RAM_IMAGES} bet** (fonda to'ldirilmoqda)\n"
+        f"⚡ C++ tezlashtirgich: **{'Faol' if _cpp_lib is not None else 'Standart'}**\n"
         f"💾 2-kanal backup fayli yangilandi.",
         parse_mode="Markdown"
     )
@@ -2764,7 +3325,6 @@ def admin_manual_backup(message):
         bot.send_message(message.chat.id, "⚠️ `CHANNEL_ID2` sozlanmagan (Environment variables'ga qo'shing).", parse_mode="Markdown")
         return
     ok, note = sync_backup_to_channel2()
-    trigger_preload_180()
     st = load_state()
     if ok:
         bot.send_message(
@@ -2899,7 +3459,7 @@ def admin_stats(message):
     active_promos = sum(1 for p in st.get("promos", {}).values() if len(p.get("used_by", [])) < int(p.get("max_uses", 1)))
     ram_imgs = get_mem_image_count()
     total_deck_slides = sum(len(d.get("slides", [])) for d in decks)
-    preload_note = " ⏳ (yuklanmoqda...)" if preload_in_progress else " ✅ (tayyor)"
+    cpp_note = "⚡ C++ + MuPDF" if _cpp_lib is not None else "MuPDF"
 
     bot.send_message(
         message.chat.id,
@@ -2909,7 +3469,7 @@ def admin_stats(message):
         f"🎟 Promo olganlar: **{promo_users}**\n"
         f"⛔ Bloklanganlar: **{blocked_users}** (Promo blok: **{promo_locked_users}**)\n"
         f"📚 Kanaldagi faol darslar: **{len(decks)}** (jami {total_deck_slides} bet)\n"
-        f"🧠 Server RAM kesh (+180 -1): **{ram_imgs} / {MAX_RAM_IMAGES} bet**{preload_note}\n"
+        f"🧠 Server RAM kesh: **{ram_imgs} / {MAX_RAM_IMAGES} bet** ({cpp_note})\n"
         f"🛡 Kunlik sahifa limiti: **{DAILY_IMG_LIMIT} ta/kun**\n"
         f"👁 Jami dars ochishlar soni: **{total_views}**\n"
         f"🎫 Ishlatilmagan promo-kodlar: **{active_promos}**",
@@ -3080,7 +3640,6 @@ def on_private_document(message):
         ok, info = apply_backup_payload(raw)
         if ok:
             sync_backup_to_channel2()
-            trigger_preload_180()
             bot.send_message(
                 message.chat.id,
                 f"✅ **JSON baza faylidan ma'lumotlar tiklandi va 2-kanalga sinxronlandi!**\n{esc_md(info)}",
@@ -3451,8 +4010,8 @@ def on_callback(call):
         st["total_views"] = int(st.get("total_views", 0)) + 1
         save_state(st, sync_cloud=True)
 
-        # Birinchi sahifalarni fonda oldindan tayyorlab qo'yish
-        warm_neighbor_pages_async(msg_id, 0, include_current=True)
+        # So'ralgan dars sahifalarini fonda keshga tayyorlashni zudlik bilan boshlash
+        warm_requested_lesson_async(msg_id, 0)
 
         bot.answer_callback_query(call.id, "✅ Dars ochildi!")
         try:
@@ -3468,14 +4027,14 @@ def on_callback(call):
         open_kb = InlineKeyboardMarkup(row_width=1)
         open_kb.add(
             InlineKeyboardButton(
-                f"📖 {deck['title']} — Mini App'da ochish",
+                f"📖 {deck['title']} — Ochish",
                 web_app=WebAppInfo(url=link)
             )
         )
         bot.send_message(
             call.message.chat.id,
             f"✅ **{esc_md(deck['title'])}** darsi ochildi!\n"
-            f"🛡 Sahifada sizning shaxsiy ID (`{u_db['uid']}`) ko'rinadi.",
+            f"⚡ Dars avtomatik telefoningiz keshiga yuklanadi (ID: `{u_db['uid']}`).",
             reply_markup=open_kb,
             parse_mode="Markdown"
         )
@@ -3811,7 +4370,6 @@ def handle_channel2_backup_restore(message):
         raw_bytes = bot.download_file(file_info.file_path)
         ok, info = apply_backup_payload(raw_bytes, source_msg_id=int(message.message_id))
         if ok:
-            trigger_preload_180()
             try:
                 bot.pin_chat_message(chat_id=CHANNEL_ID2, message_id=message.message_id, disable_notification=True)
             except Exception:
@@ -3820,8 +4378,7 @@ def handle_channel2_backup_restore(message):
                 try:
                     bot.send_message(
                         ADMIN_ID,
-                        f"✅ **2-kanaldan (`CHANNEL_ID2`) JSON baza o'qildi va tiklandi!**\n{esc_md(info)}\n"
-                        f"🧠 Server RAM keshga 180 tagacha sahifa yuklanmoqda...",
+                        f"✅ **2-kanaldan (`CHANNEL_ID2`) JSON baza o'qildi va tiklandi!**\n{esc_md(info)}",
                         parse_mode="Markdown"
                     )
                 except Exception:
@@ -3841,7 +4398,6 @@ def on_channel_material(message):
 def startup_background_tasks():
     restore_backup_from_channel2_on_startup()
     verify_channel_posts_alive()
-    preload_180_slides_bg()
 
 
 if __name__ == "__main__":
