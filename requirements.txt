@@ -1,7 +1,9 @@
-pyTelegramBotAPI
-Flask
+aiogram>=3.7.0
+aiohttp>=3.9.0
 Pillow
 PyMuPDF
+pyTelegramBotAPI
+Flask
 python-pptx
 python-docx
 openpyxl
