@@ -1,14 +1,15 @@
-"""
-wbot.py — Avangard Web Bot (2-kanal JSON kesh + tezkor WebP sahifa uzatish)
+from __future__ import annotations
 
-Arxitektura:
-1. 1-kanal (SOURCE_CHANNEL_ID): Asl PDF dars fayllari turadi.
-2. 2-kanal (JSON_CHANNEL_ID): Har bir dars uchun 1 nuqta pasaytirilgan (zoom=1.28, WebP q=68),
-   lekin formulalari tiniq sahifalar JSON fayl (lesson_<id>.json) sifatida saqlanadi va yangilanadi.
-3. "Darslarni o'chirish" tugmasi bosilmaguncha 2-kanaldagi JSON fayllar saqlanib turadi;
-   talaba darsni ochganda og'ir PDF qayta render qilinmasdan, tayyor JSON dan tezkor uzatiladi.
-4. Frontendda localStorage (5 MB limit) o'rniga Cache API ishlatiladi; avval 1-bet darhol
-   ekranga chiqadi, qolgan betlar 1 tadan navbat bilan keshlanadi, ID watermark <canvas> da chiziladi.
+"""
+wbot.py — Avangard Web Bot (Xatosiz Render versiyasi + 2-kanal JSON kesh + WebP/JPEG siqish)
+
+Tuzatilgan xatolar:
+1. Pillow (PIL) majburiy importi olib tashlandi — PyMuPDF (fitz) to'g'ridan-to'g'ri WebP/JPEG yaratadi
+   (Pillow o'rnatilmagan bo'lsa ham ModuleNotFoundError bermaydi).
+2. Render zero-downtime deploy vaqtida yuz beradigan TelegramConflictError va webhook konflikti
+   hal qilindi (delete_webhook + qayta ulanish sikli).
+3. Kanal ID larini ham raqam (-100...), ham @username ko'rinishida xavfsiz o'qiydi (ValueError bermaydi).
+4. from __future__ import annotations qo'shildi — Python 3.8+ barcha versiyalarda ishlaydi.
 """
 
 import asyncio
@@ -18,10 +19,11 @@ import json
 import logging
 import os
 import time
-from typing import Optional
+from typing import Optional, Union
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramConflictError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     BufferedInputFile,
@@ -32,7 +34,11 @@ from aiogram.types import (
     Message,
     WebAppInfo,
 )
-from PIL import Image
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 try:
     import fitz  # PyMuPDF
@@ -46,21 +52,56 @@ except ImportError:
 
 
 # ==================== SOZLAMALAR ====================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://avangard-web-1.onrender.com")
-SOURCE_CHANNEL_ID = int(os.getenv("SOURCE_CHANNEL_ID", "-1001111111111"))  # 1-kanal (PDF)
-JSON_CHANNEL_ID = int(os.getenv("JSON_CHANNEL_ID", "-1002222222222"))      # 2-kanal (JSON kesh)
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "1001").split(",") if x.strip().isdigit()}
+def _env_str(name: str, default: str = "") -> str:
+    val = os.getenv(name)
+    return val.strip() if val and val.strip() else default
 
-PORT = int(os.getenv("PORT", "8080"))
-INDEX_FILE = os.getenv("LESSONS_INDEX_FILE", "lessons_index.json")
 
-# Sifat va tezlik balansi: 1 nuqta past, lekin mayda shrift va formulalar tiniq (~35-65 KB/bet)
-RENDER_ZOOM = float(os.getenv("RENDER_ZOOM", "1.28"))
-WEBP_QUALITY = int(os.getenv("WEBP_QUALITY", "68"))
+def _env_int(name: str, default: int) -> int:
+    val = _env_str(name, "")
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
 
-logging.basicConfig(level=logging.INFO)
+
+def _env_chat_id(name: str, default: Union[int, str]) -> Union[int, str]:
+    val = _env_str(name, "")
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return val  # @channel_username bo'lsa ham ishlaydi
+
+
+BOT_TOKEN = _env_str("BOT_TOKEN", "")
+WEBAPP_URL = _env_str("WEBAPP_URL", "https://avangard-web-1.onrender.com").rstrip("/")
+SOURCE_CHANNEL_ID = _env_chat_id("SOURCE_CHANNEL_ID", -1001111111111)  # 1-kanal (PDF)
+JSON_CHANNEL_ID = _env_chat_id("JSON_CHANNEL_ID", -1002222222222)      # 2-kanal (JSON kesh)
+ADMIN_IDS = {
+    int(x.strip())
+    for x in _env_str("ADMIN_IDS", "1001").split(",")
+    if x.strip().lstrip("-").isdigit()
+}
+
+PORT = _env_int("PORT", 8080)
+INDEX_FILE = _env_str("LESSONS_INDEX_FILE", "lessons_index.json")
+
+# 1 nuqta pasaytirilgan, lekin formulalari juda tiniq sifat (~35-65 KB/sahifa)
+RENDER_ZOOM = float(_env_str("RENDER_ZOOM", "1.28"))
+IMAGE_QUALITY = _env_int("WEBP_QUALITY", 68)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
 logger = logging.getLogger("avangard_wbot")
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN bo'sh! Render Environment Variables bo'limida BOT_TOKEN ni tekshiring.")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -69,7 +110,6 @@ dp.include_router(router)
 
 _build_locks: dict[str, asyncio.Lock] = {}
 _bg_tasks: set[asyncio.Task] = set()
-# Operativ xotirada oxirgi ochilgan 3 ta darsning JSON i (512 MB RAM uchun xavfsiz LRU)
 _ram_lesson_cache: dict[str, dict] = {}
 MAX_RAM_LESSONS = 3
 
@@ -89,7 +129,16 @@ def _remember_in_ram(lesson_id: str, payload: dict) -> None:
     _ram_lesson_cache[lesson_id] = payload
 
 
-# ==================== INDEKS (DARS -> 1-KANAL PDF & 2-KANAL JSON) ====================
+def _match_chat(chat, target: Union[int, str]) -> bool:
+    if chat is None:
+        return False
+    if isinstance(target, int):
+        return chat.id == target
+    t = str(target).lstrip("@").lower()
+    return (chat.username or "").lower() == t
+
+
+# ==================== INDEKS ====================
 def load_index() -> dict:
     if not os.path.exists(INDEX_FILE):
         return {"lessons": {}}
@@ -107,7 +156,7 @@ def save_index(data: dict) -> None:
     os.replace(tmp, INDEX_FILE)
 
 
-# ==================== PDF -> TEZKOR WEBP RENDER ====================
+# ==================== PDF -> TEZKOR SIQILGAN RASM RENDER ====================
 def get_pdf_page_count(pdf_bytes: bytes) -> int:
     if fitz is not None:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -121,31 +170,48 @@ def get_pdf_page_count(pdf_bytes: bytes) -> int:
             return len(doc)
         finally:
             doc.close()
-    raise RuntimeError("PyMuPDF (fitz) yoki pypdfium2 o'rnatilmagan.")
+    raise RuntimeError("PDF o'qish uchun PyMuPDF (fitz) yoki pypdfium2 o'rnatilmagan.")
 
 
-def render_page_webp_b64(pdf_bytes: bytes, page_index: int) -> str:
+def render_page_compressed_b64(pdf_bytes: bytes, page_index: int) -> tuple[str, str]:
+    """
+    Sahifani 1 nuqta pasaytirilgan sifatda siqib (base64_str, mime_type) qaytaradi.
+    Pillow bo'lmasa ham PyMuPDF (fitz) ning ichki WebP/JPEG encoderidan foydalanadi.
+    """
     if fitz is not None:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
             page = doc.load_page(page_index)
             pix = page.get_pixmap(matrix=fitz.Matrix(RENDER_ZOOM, RENDER_ZOOM), alpha=False)
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+            if Image is not None:
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                buf = io.BytesIO()
+                img.save(buf, format="WEBP", quality=IMAGE_QUALITY, method=4)
+                return base64.b64encode(buf.getvalue()).decode("ascii"), "image/webp"
+
+            # Pillow o'rnatilmagan bo'lsa — fitz ning o'zidan WebP yoki JPEG olamiz
+            try:
+                raw = pix.tobytes("webp", jpg_quality=IMAGE_QUALITY)
+                return base64.b64encode(raw).decode("ascii"), "image/webp"
+            except Exception:
+                raw = pix.tobytes("jpeg", jpg_quality=IMAGE_QUALITY)
+                return base64.b64encode(raw).decode("ascii"), "image/jpeg"
         finally:
             doc.close()
-    elif pdfium is not None:
+
+    if pdfium is not None and Image is not None:
         doc = pdfium.PdfDocument(pdf_bytes)
         try:
             bitmap = doc[page_index].render(scale=RENDER_ZOOM)
             img = bitmap.to_pil().convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="WEBP", quality=IMAGE_QUALITY, method=4)
+            return base64.b64encode(buf.getvalue()).decode("ascii"), "image/webp"
         finally:
             doc.close()
-    else:
-        raise RuntimeError("PyMuPDF (fitz) yoki pypdfium2 o'rnatilmagan.")
 
-    buf = io.BytesIO()
-    img.save(buf, format="WEBP", quality=WEBP_QUALITY, method=4)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+    raise RuntimeError("PDF render uchun PyMuPDF (fitz) o'rnatilmagan.")
 
 
 # ==================== 2-KANALDA JSON YARATISH / YANGILASH / O'QISH ====================
@@ -180,20 +246,20 @@ async def build_and_sync_json_to_channel2(
     pdf_bytes: bytes,
     first_page_num: int,
     first_page_b64: str,
+    mime: str = "image/webp",
 ) -> None:
-    """
-    Barcha sahifalarni 1 tadan siqib, 2-kanalda lesson_<id>.json faylini yaratadi yoki yangilaydi.
-    """
     lock = _get_lock(lesson_id)
     async with lock:
         total_pages = await asyncio.to_thread(get_pdf_page_count, pdf_bytes)
         pages_map: dict[str, str] = {str(first_page_num): first_page_b64}
+        detected_mime = mime
 
         for i in range(total_pages):
             p_no = i + 1
             if str(p_no) in pages_map:
                 continue
-            pages_map[str(p_no)] = await asyncio.to_thread(render_page_webp_b64, pdf_bytes, i)
+            b64, detected_mime = await asyncio.to_thread(render_page_compressed_b64, pdf_bytes, i)
+            pages_map[str(p_no)] = b64
             await asyncio.sleep(0.01)
 
         idx = load_index()
@@ -202,8 +268,9 @@ async def build_and_sync_json_to_channel2(
             "lesson_id": lesson_id,
             "title": meta.get("title", f"Dars #{lesson_id}"),
             "total_pages": total_pages,
+            "mime": detected_mime,
             "zoom": RENDER_ZOOM,
-            "quality": WEBP_QUALITY,
+            "quality": IMAGE_QUALITY,
             "updated_at": int(time.time()),
             "pages": pages_map,
         }
@@ -237,13 +304,10 @@ async def build_and_sync_json_to_channel2(
         meta["total_pages"] = total_pages
         save_index(idx)
         _remember_in_ram(lesson_id, payload)
-        logger.info("2-kanal JSON yangilandi: lesson_%s (%d bet)", lesson_id, total_pages)
+        logger.info("2-kanal JSON tayyorlandi: lesson_%s (%d sahifa)", lesson_id, total_pages)
 
 
 async def delete_lesson_from_channel2(lesson_id: Optional[str] = None) -> int:
-    """
-    "Darslarni o'chirish" tugmasi bosilganda 2-kanaldagi JSON xabarlarini va indeksni o'chiradi.
-    """
     idx = load_index()
     lessons = idx.get("lessons", {})
     target_ids = [lesson_id] if lesson_id else list(lessons.keys())
@@ -267,11 +331,11 @@ async def delete_lesson_from_channel2(lesson_id: Optional[str] = None) -> int:
 
 
 # ==================== TELEGRAM BOT HANDLERLARI ====================
-@router.channel_post(F.chat.id == SOURCE_CHANNEL_ID, F.document)
+@router.channel_post(F.document)
 async def on_new_pdf_in_source_channel(message: Message) -> None:
-    """
-    1-kanalga yangi PDF tashlanganda avtomatik ro'yxatga oladi va 2-kanal uchun JSON tayyorlaydi.
-    """
+    if not _match_chat(message.chat, SOURCE_CHANNEL_ID):
+        return
+
     doc = message.document
     if not doc or not (doc.file_name or "").lower().endswith(".pdf"):
         return
@@ -292,8 +356,8 @@ async def on_new_pdf_in_source_channel(message: Message) -> None:
     save_index(idx)
 
     pdf_bytes = await download_telegram_file_bytes(doc.file_id)
-    first_b64 = await asyncio.to_thread(render_page_webp_b64, pdf_bytes, 0)
-    await build_and_sync_json_to_channel2(lesson_id, pdf_bytes, 1, first_b64)
+    first_b64, mime = await asyncio.to_thread(render_page_compressed_b64, pdf_bytes, 0)
+    await build_and_sync_json_to_channel2(lesson_id, pdf_bytes, 1, first_b64, mime)
 
 
 @router.message(CommandStart())
@@ -311,7 +375,10 @@ async def cmd_start(message: Message) -> None:
         kb.append(
             [InlineKeyboardButton(text="🗑 Darslarni o'chirish", callback_data="admin:delete_all")]
         )
-    await message.answer("Avangard Web platformasiga xush kelibsiz:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await message.answer(
+        "Avangard Web platformasiga xush kelibsiz:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
+    )
 
 
 @router.callback_query(F.data == "admin:delete_all")
@@ -324,6 +391,10 @@ async def cb_delete_all_lessons(call: CallbackQuery) -> None:
 
 
 # ==================== WEB API VA MINI APP ====================
+async def health_check(request: web.Request) -> web.Response:
+    return web.json_response({"status": "ok"})
+
+
 async def api_lessons(request: web.Request) -> web.Response:
     idx = load_index()
     items = [
@@ -339,14 +410,16 @@ async def api_lessons(request: web.Request) -> web.Response:
 
 async def api_page(request: web.Request) -> web.Response:
     lesson_id = str(request.query.get("lesson_id", "")).strip()
-    page_num = max(1, int(request.query.get("page", "1")))
+    try:
+        page_num = max(1, int(request.query.get("page", "1")))
+    except ValueError:
+        page_num = 1
 
     idx = load_index()
     meta = idx.get("lessons", {}).get(lesson_id)
     if not meta:
         return web.json_response({"ok": False, "error": "Dars topilmadi"}, status=404)
 
-    # 1. Avval 2-kanaldagi tayyor JSON dan o'qiymiz (PDF yuklanmaydi, darhol qaytadi)
     cached_json = await fetch_lesson_json_from_channel2(lesson_id)
     if cached_json and str(page_num) in cached_json.get("pages", {}):
         return web.json_response(
@@ -356,20 +429,18 @@ async def api_page(request: web.Request) -> web.Response:
                 "title": cached_json.get("title", meta.get("title", "")),
                 "page": page_num,
                 "total_pages": int(cached_json.get("total_pages", len(cached_json["pages"]))),
-                "mime": "image/webp",
+                "mime": cached_json.get("mime", "image/webp"),
                 "page_b64": cached_json["pages"][str(page_num)],
             }
         )
 
-    # 2. Hali JSON tayyor bo'lmasa — 1-kanaldan PDF olib, so'ralgan sahifani darhol render qilamiz
     pdf_bytes = await download_telegram_file_bytes(meta["pdf_file_id"])
     total_pages = await asyncio.to_thread(get_pdf_page_count, pdf_bytes)
     safe_page = min(page_num, total_pages)
-    page_b64 = await asyncio.to_thread(render_page_webp_b64, pdf_bytes, safe_page - 1)
+    page_b64, mime = await asyncio.to_thread(render_page_compressed_b64, pdf_bytes, safe_page - 1)
 
-    # Qolgan sahifalarni 2-kanaldagi JSON ga fonda yozib qo'yamiz
     task = asyncio.create_task(
-        build_and_sync_json_to_channel2(lesson_id, pdf_bytes, safe_page, page_b64)
+        build_and_sync_json_to_channel2(lesson_id, pdf_bytes, safe_page, page_b64, mime)
     )
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
@@ -381,7 +452,7 @@ async def api_page(request: web.Request) -> web.Response:
             "title": meta.get("title", ""),
             "page": safe_page,
             "total_pages": total_pages,
-            "mime": "image/webp",
+            "mime": mime,
             "page_b64": page_b64,
         }
     )
@@ -562,8 +633,32 @@ async def webapp_page(request: web.Request) -> web.Response:
     return web.Response(text=MINI_APP_HTML, content_type="text/html")
 
 
+async def run_bot_polling_resilient() -> None:
+    """
+    Render yangi deploy qilayotganda eski instance bilan getUpdates konflikti
+    yuz bersa yoki webhook qolib ketgan bo'lsa, status 1 bilan qulamasdan qayta ulanadi.
+    """
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+    except Exception as exc:
+        logger.warning("Webhook tozalashda ogohlantirish: %s", exc)
+
+    while True:
+        try:
+            await dp.start_polling(bot, handle_signals=False)
+            break
+        except TelegramConflictError:
+            logger.warning("Eski bot nusxasi hali yopilmagan (Conflict). 3 soniyadan so'ng qayta ulanadi...")
+            await asyncio.sleep(3)
+        except Exception as exc:
+            logger.exception("Bot polling xatosi, 3 soniyadan so'ng qayta uriniladi: %s", exc)
+            await asyncio.sleep(3)
+
+
 async def start_services() -> None:
     app = web.Application()
+    app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
     app.router.add_get("/webapp", webapp_page)
     app.router.add_get("/api/lessons", api_lessons)
     app.router.add_get("/api/page", api_page)
@@ -572,9 +667,9 @@ async def start_services() -> None:
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info("Web server %s portda ishga tushdi", PORT)
+    logger.info("Web server 0.0.0.0:%s portda ishga tushdi", PORT)
 
-    await dp.start_polling(bot)
+    await run_bot_polling_resilient()
 
 
 if __name__ == "__main__":
