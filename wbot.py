@@ -18,7 +18,6 @@ from telebot.types import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     WebAppInfo,
-    InputMediaDocument,
 )
 from flask import Flask, Response, render_template_string, redirect, url_for, request, jsonify
 from PIL import Image, ImageDraw, ImageFont
@@ -46,8 +45,9 @@ except ImportError:
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL_ID1 = int(os.getenv("CHANNEL_ID1", os.getenv("CHANNEL_ID", "0")))
-CHANNEL_ID2 = int(os.getenv("CHANNEL_ID2", "0"))
+CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
+BACKUP_CHANNEL_ID = int(os.getenv("BACKUP_CHANNEL_ID", "0"))
+BACKUP_SYNC_LOCK = threading.Lock()
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 SECRET_KEY = os.getenv("SECRET_KEY", "") or secrets.token_hex(24)
@@ -63,7 +63,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 DECKS_META_FILE = os.path.join(BASE_DIR, "decks_meta.json")
-BACKUP_FILENAME = "avangard_backup.json"
 
 os.makedirs(TMP_DIR, exist_ok=True)
 
@@ -76,7 +75,6 @@ MEM_IMAGES = OrderedDict()
 mem_lock = threading.Lock()
 state_lock = threading.Lock()
 hydration_lock = threading.Lock()
-sync2_lock = threading.Lock()
 user_steps = {}
 
 last_phone_prompt = {}
@@ -153,13 +151,12 @@ def base_web_url() -> str:
     return f"http://{get_local_ip()}:{WEB_PORT}"
 
 
-# ==================== USER, PROMO & STATS DATABASE + CHANNEL_ID2 BACKUP ====================
+# ==================== USER, PROMO & STATS DATABASE ====================
 
 def default_state() -> dict:
     return {
         "next_uid": 1001,
         "red_button_active": False,
-        "backup_msg_id": 0,
         "users": {},
         "promos": {},
         "deck_views": {},
@@ -167,261 +164,62 @@ def default_state() -> dict:
     }
 
 
-def _build_backup_payload(st: dict) -> bytes:
-    with mem_lock:
-        decks_snapshot = [
-            {
-                "msg_id": int(d.get("msg_id", 0)),
-                "file_id": d.get("file_id", ""),
-                "media_type": d.get("media_type", ""),
-                "title": d.get("title", ""),
-                "file_name": d.get("file_name", ""),
-                "doc_type": d.get("doc_type", ""),
-                "caption": d.get("caption", ""),
-                "slides": [
-                    {
-                        "title": s.get("title", "Sahifa"),
-                        "image": s.get("image", ""),
-                        "caption": s.get("caption", "")
-                    }
-                    for s in d.get("slides", [])
-                ]
-            }
-            for d in MEM_DECKS
-        ]
-    payload = {
-        "backup_version": 2,
-        "updated_at": int(time.time()),
-        "state": st,
-        "decks_meta": decks_snapshot
-    }
-    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-
-
-def sync_backup_to_channel2(force_new: bool = False):
-    """Bitta avangard_backup.json faylini CHANNEL_ID2 ga yangilab yozadi (fayllarni ko'paytirmaydi)."""
-    if not CHANNEL_ID2 or not BOT_TOKEN:
-        return
-    with sync2_lock:
-        st = load_state()
-        raw_bytes = _build_backup_payload(st)
-        users = st.get("users", {})
-        verified_cnt = sum(1 for u in users.values() if u.get("phone"))
-        caption = (
-            f"📊 <b>Avangard Baza va Statistika (Avto-yangilanuvchi)</b>\n"
-            f"👥 Jami obunachilar: <b>{len(users)}</b> (📱 Kontaktli: <b>{verified_cnt}</b>)\n"
-            f"📚 Faol darslar: <b>{len(load_decks())}</b>\n"
-            f"👁 Umumiy ko'rishlar: <b>{st.get('total_views', 0)}</b>\n"
-            f"🕒 Yangilangan: <code>{time.strftime('%Y-%m-%d %H:%M:%S')}</code>"
-        )
-
-        msg_id = int(st.get("backup_msg_id") or 0)
-        bio = io.BytesIO(raw_bytes)
-        bio.name = BACKUP_FILENAME
-
-        if msg_id > 0 and not force_new:
-            try:
-                media = InputMediaDocument(media=bio, caption=caption, parse_mode="HTML")
-                bot.edit_message_media(
-                    chat_id=CHANNEL_ID2,
-                    message_id=msg_id,
-                    media=media
-                )
-                return
-            except Exception as e:
-                err_txt = str(e).lower()
-                if "message is not modified" in err_txt:
-                    return
-                if "retry after" in err_txt:
-                    return
-
-        try:
-            bio2 = io.BytesIO(raw_bytes)
-            bio2.name = BACKUP_FILENAME
-            sent = bot.send_document(
-                chat_id=CHANNEL_ID2,
-                document=bio2,
-                caption=caption,
-                parse_mode="HTML"
-            )
-            with state_lock:
-                cur_st = _read_state_unlocked()
-                cur_st["backup_msg_id"] = int(sent.message_id)
-                _write_state_unlocked(cur_st)
-            try:
-                bot.pin_chat_message(chat_id=CHANNEL_ID2, message_id=sent.message_id, disable_notification=True)
-            except Exception:
-                pass
-        except Exception as e:
-            print(f"[CHANNEL_ID2 backup send error]: {e}")
-
-
-_backup_timer_lock = threading.Lock()
-_backup_pending = False
-
-
-def schedule_channel2_sync(delay: float = 2.5):
-    """Qisqa vaqt ichidagi ketma-ket o'zgarishlarni jamlab, bitta faylga yozadi."""
-    global _backup_pending
-    if not CHANNEL_ID2:
-        return
-    with _backup_timer_lock:
-        if _backup_pending:
-            return
-        _backup_pending = True
-
-    def _worker():
-        global _backup_pending
-        time.sleep(delay)
-        with _backup_timer_lock:
-            _backup_pending = False
-        sync_backup_to_channel2()
-
-    threading.Thread(target=_worker, daemon=True).start()
-
-
-def apply_backup_payload(raw_bytes: bytes, source_msg_id: int = 0) -> tuple[bool, str]:
-    """CHANNEL_ID2 dan olingan yoki qo'lda qayta tashlangan JSON faylni o'qib, eski va yangi ma'lumotlarni tiklaydi."""
-    try:
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-    except Exception as e:
-        return False, f"JSON o'qishda xato: {e}"
-
-    if not isinstance(parsed, dict):
-        return False, "Noto'g'ri JSON tuzilmasi."
-
-    # Ham yangi {"state": ..., "decks_meta": ...}, ham eski to'g'ridan-to'g'ri {"users": ...} formatni qo'llaydi
-    incoming_state = parsed.get("state") if isinstance(parsed.get("state"), dict) else parsed
-    incoming_decks = parsed.get("decks_meta") if isinstance(parsed.get("decks_meta"), list) else None
-
-    with state_lock:
-        cur_st = _read_state_unlocked()
-        merged = default_state()
-        merged.update(cur_st)
-
-        # Eski va joriy foydalanuvchilarni birlashtirish (hech kim yo'qolmaydi)
-        merged_users = dict(incoming_state.get("users") or {})
-        for k, u in (cur_st.get("users") or {}).items():
-            if k not in merged_users:
-                merged_users[k] = u
-            else:
-                # Eng katta quota va barcha ochilgan darslarni saqlab qolish
-                inc_u = merged_users[k]
-                inc_u["quota"] = max(int(inc_u.get("quota", 2)), int(u.get("quota", 2)))
-                inc_u["views"] = max(int(inc_u.get("views", 0)), int(u.get("views", 0)))
-                inc_u["unlocked_decks"] = sorted(set(
-                    [int(x) for x in inc_u.get("unlocked_decks", [])] +
-                    [int(x) for x in u.get("unlocked_decks", [])]
-                ))
-                if not inc_u.get("phone") and u.get("phone"):
-                    inc_u["phone"] = u["phone"]
-                if u.get("accepted_terms"):
-                    inc_u["accepted_terms"] = True
-                if u.get("blocked"):
-                    inc_u["blocked"] = True
-                merged_users[k] = inc_u
-
-        merged_promos = dict(incoming_state.get("promos") or {})
-        for code, p in (cur_st.get("promos") or {}).items():
-            if code not in merged_promos:
-                merged_promos[code] = p
-
-        merged_deck_views = dict(incoming_state.get("deck_views") or {})
-        for mid, cnt in (cur_st.get("deck_views") or {}).items():
-            merged_deck_views[mid] = max(int(merged_deck_views.get(mid, 0)), int(cnt))
-
-        max_uid_from_users = max([1000] + [int(u.get("uid", 1000)) for u in merged_users.values()])
-        merged["next_uid"] = max(
-            int(incoming_state.get("next_uid", 1001)),
-            int(cur_st.get("next_uid", 1001)),
-            max_uid_from_users + 1
-        )
-        merged["red_button_active"] = bool(incoming_state.get("red_button_active", cur_st.get("red_button_active", False)))
-        merged["users"] = merged_users
-        merged["promos"] = merged_promos
-        merged["deck_views"] = merged_deck_views
-        merged["total_views"] = max(int(incoming_state.get("total_views", 0)), int(cur_st.get("total_views", 0)))
-
-        if source_msg_id > 0:
-            merged["backup_msg_id"] = int(source_msg_id)
-        elif int(incoming_state.get("backup_msg_id", 0)) > 0:
-            merged["backup_msg_id"] = int(incoming_state["backup_msg_id"])
-
-        _write_state_unlocked(merged)
-
-    if incoming_decks is not None:
-        with mem_lock:
-            existing_by_mid = {int(d.get("msg_id", 0)): d for d in MEM_DECKS}
-            for item in incoming_decks:
-                if isinstance(item, dict) and int(item.get("msg_id", 0)) > 0:
-                    mid = int(item["msg_id"])
-                    if mid not in existing_by_mid:
-                        MEM_DECKS.append(item)
-            save_decks_meta_unlocked()
-
-    users_cnt = len(merged["users"])
-    phones_cnt = sum(1 for u in merged["users"].values() if u.get("phone"))
-    return True, f"Obunachilar: {users_cnt} ta (kontaktli: {phones_cnt} ta), ko'rishlar: {merged['total_views']}"
-
-
-def restore_backup_from_channel2_on_startup():
-    """Server restart bo'lganda CHANNEL_ID2 dagi pin qilingan avangard_backup.json faylini avtomatik o'qiydi."""
-    if not CHANNEL_ID2 or not BOT_TOKEN:
-        return
-    try:
-        chat_info = bot.get_chat(CHANNEL_ID2)
-        pinned = getattr(chat_info, "pinned_message", None)
-        if pinned and getattr(pinned, "document", None):
-            doc = pinned.document
-            if (doc.file_name or "").lower().endswith(".json"):
-                f_info = bot.get_file(doc.file_id)
-                raw = bot.download_file(f_info.file_path)
-                ok, info = apply_backup_payload(raw, source_msg_id=int(pinned.message_id))
-                if ok:
-                    print(f"[CHANNEL_ID2 startup restore OK]: {info}")
-                    return
-    except Exception as e:
-        print(f"[CHANNEL_ID2 pinned restore check]: {e}")
-
-    # Agar pin bo'lmasa, lekin lokal state_file da backup_msg_id bo'lsa o'shani ham tekshiradi
-    st = load_state()
-    if st.get("users") or load_decks():
-        schedule_channel2_sync(delay=1.0)
-
-
-def _read_state_unlocked() -> dict:
-    if not os.path.exists(STATE_FILE):
-        st = default_state()
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(st, f, ensure_ascii=False, indent=2)
-        return st
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                return default_state()
-            for k, v in default_state().items():
-                data.setdefault(k, v)
-            return data
-    except Exception:
-        return default_state()
-
-
-def _write_state_unlocked(st: dict):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=2)
-
-
 def load_state() -> dict:
     with state_lock:
-        return _read_state_unlocked()
+        if not os.path.exists(STATE_FILE):
+            st = default_state()
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False, indent=2)
+            return st
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if not isinstance(data, dict):
+                    return default_state()
+                for k, v in default_state().items():
+                    data.setdefault(k, v)
+                return data
+        except Exception:
+            return default_state()
 
 
-def save_state(st: dict, sync_cloud: bool = True):
+def backup_file_to_channel(file_path: str, caption_tag: str):
+    """bot_state.json yoki decks_meta.json ni 2-kanalga doimiy saqlab qo'yadi."""
+    if not BACKUP_CHANNEL_ID or not os.path.exists(file_path):
+        return
+    with BACKUP_SYNC_LOCK:
+        try:
+            with open(file_path, "rb") as f:
+                bot.send_document(
+                    BACKUP_CHANNEL_ID,
+                    f,
+                    caption=f"{caption_tag} | {time.strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+        except Exception as e:
+            print(f"[Backup error ({caption_tag})]: {e}")
+
+
+def backup_state_async():
+    threading.Thread(
+        target=backup_file_to_channel,
+        args=(STATE_FILE, "#BOT_STATE_BACKUP"),
+        daemon=True
+    ).start()
+
+
+def backup_decks_meta_async():
+    threading.Thread(
+        target=backup_file_to_channel,
+        args=(DECKS_META_FILE, "#DECKS_META_BACKUP"),
+        daemon=True
+    ).start()
+
+
+def save_state(st: dict):
     with state_lock:
-        _write_state_unlocked(st)
-    if sync_cloud:
-        schedule_channel2_sync()
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+    backup_state_async()
 
 
 def get_or_create_user(tg_user) -> dict:
@@ -453,9 +251,8 @@ def get_or_create_user(tg_user) -> dict:
             "joined_at": now
         }
         st["users"][key] = u
-        save_state(st, sync_cloud=True)
+        save_state(st)
     else:
-        changed = (u.get("name") != full_name) or (u.get("username") != username)
         u["name"] = full_name
         u["username"] = username
         u["last_active"] = now
@@ -463,7 +260,7 @@ def get_or_create_user(tg_user) -> dict:
         u.setdefault("promo_locked", False)
         if "accepted_terms" not in u:
             u["accepted_terms"] = bool(u.get("phone")) or (tg_user.id == ADMIN_ID)
-        save_state(st, sync_cloud=changed)
+        save_state(st)
     return u
 
 
@@ -523,6 +320,7 @@ def save_decks_meta_unlocked():
     try:
         with open(DECKS_META_FILE, "w", encoding="utf-8") as f:
             json.dump(meta_list, f, ensure_ascii=False, indent=2)
+        backup_decks_meta_async()
     except Exception as e:
         print(f"[save_decks_meta error]: {e}")
 
@@ -603,7 +401,7 @@ def _cleanup_user_unlocked_msg_id(msg_id: int):
         st["deck_views"].pop(str(msg_id), None)
         changed = True
     if changed:
-        save_state(st, sync_cloud=True)
+        save_state(st)
 
 
 def remove_deck_by_msg_id(msg_id: int) -> str:
@@ -618,47 +416,19 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
                 break
     if removed_title:
         _cleanup_user_unlocked_msg_id(int(msg_id))
-        schedule_channel2_sync()
     return removed_title
-
-
-def delete_lesson_and_channel_file(msg_id: int) -> tuple[bool, str, str]:
-    """
-    Web admin oynasidan yoki buyruqdan o'chirilganda:
-    1) CHANNEL_ID1 dagi dars faylini (xabarini) o'chiradi;
-    2) Server xotirasi va ro'yxatidan o'chiradi;
-    3) CHANNEL_ID2 dagi backup faylni yangilaydi.
-    """
-    deck = get_deck_by_msg_id(msg_id)
-    title = deck.get("title", f"Dars #{msg_id}") if deck else f"Dars #{msg_id}"
-    channel_note = ""
-
-    if CHANNEL_ID1 and int(msg_id) > 0:
-        try:
-            bot.delete_message(chat_id=CHANNEL_ID1, message_id=int(msg_id))
-            channel_note = "CHANNEL_ID1 dagi fayl ham o'chirildi"
-        except Exception as e:
-            err_txt = str(e).lower()
-            if "message to delete not found" in err_txt or "message_id_invalid" in err_txt:
-                channel_note = "Kanalda avval o'chirilgan ekan"
-            else:
-                return False, title, f"Kanaldan fayl o'chmadi (bot kanalda admin ekanini tekshiring): {e}"
-
-    removed_title = remove_deck_by_msg_id(int(msg_id))
-    final_title = removed_title or title
-    return True, final_title, channel_note or "Ro'yxatdan o'chirildi"
 
 
 def check_channel_post_exists(msg_id: int):
     """
-    CHANNEL_ID1 dagi xabar o'chirilgan-o'chirilmaganini ADMIN_ID ga hech qanday fayl/xabar
+    Kanaldagi xabar o'chirilgan-o'chirilmaganini ADMIN_ID ga hech qanday fayl/xabar
     yubormasdan tekshiradi.
     """
-    if not CHANNEL_ID1 or msg_id <= 0:
+    if not CHANNEL_ID or msg_id <= 0:
         return None
     try:
         bot.edit_message_reply_markup(
-            chat_id=CHANNEL_ID1,
+            chat_id=CHANNEL_ID,
             message_id=int(msg_id),
             reply_markup=None
         )
@@ -1097,7 +867,6 @@ def add_slides_to_topic(
                 _cleanup_user_unlocked_msg_id(old_msg_id)
 
         save_decks_meta_unlocked()
-        schedule_channel2_sync()
         return len(target["slides"])
 
 
@@ -1247,7 +1016,7 @@ def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
     return pages
 
 
-# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS + ADMIN DELETE) ====================
+# ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS + STATIC WATERMARK GRID) ====================
 
 WEB_TEMPLATE = """<!doctype html>
 <html lang="uz">
@@ -1281,9 +1050,6 @@ WEB_TEMPLATE = """<!doctype html>
     .web-btn.primary:hover { background: #1d4ed8; }
     .web-btn.success { background: #16a34a; border-color: #16a34a; color: #fff; }
     .web-btn.success:hover { background: #15803d; }
-    .web-btn.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
-    .web-btn.danger:hover { background: #b91c1c; }
-    .web-btn:disabled { opacity: 0.5; pointer-events: none; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 14px; margin-bottom: 16px; }
     .lesson-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 10px; border-bottom: 1px solid #334155; }
     .lesson-row:last-child { border-bottom: none; }
@@ -1294,7 +1060,7 @@ WEB_TEMPLATE = """<!doctype html>
       border-radius: 6px; background: #334155; color: #93c5fd; margin-left: 6px; text-transform: uppercase;
     }
     .lesson-meta { color: #94a3b8; font-size: 13px; margin-top: 4px; }
-    .num-btns { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+    .num-btns { display: flex; flex-wrap: wrap; gap: 7px; }
     .num-btn {
       display: inline-flex; align-items: center; justify-content: center;
       min-width: 38px; height: 38px; padding: 0 11px; border-radius: 9px;
@@ -1303,11 +1069,6 @@ WEB_TEMPLATE = """<!doctype html>
     }
     .num-btn:hover { background: #1d4ed8; }
     .num-btn.active { background: #16a34a; }
-    .admin-del-row { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
-    .admin-deck-footer {
-      margin-top: 16px; padding-top: 14px; border-top: 1px solid #334155;
-      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
-    }
     .slide-stage {
       position: relative;
       width: 100%; min-height: 260px; border-radius: 12px; overflow: hidden;
@@ -1381,20 +1142,13 @@ WEB_TEMPLATE = """<!doctype html>
         {% for d in decks %}
           {% set idx = loop.index0 %}
           {% set count = d.slides|length %}
-          <div class="lesson-row" id="lesson-row-{{ d.msg_id }}">
-            <div style="flex:1; min-width:220px;">
+          <div class="lesson-row">
+            <div>
               <a class="topic-link" href="/deck/{{ d.msg_id }}?page=0&t={{ token }}">
                 {{ idx + 1 }}. {{ d.title }}
                 {% if d.doc_type %}<span class="badge">{{ d.doc_type }}</span>{% endif %}
               </a>
               <div class="lesson-meta">Sahifalar soni: {{ count }} ta</div>
-              {% if is_admin %}
-                <div class="admin-del-row">
-                  <button type="button" class="web-btn danger" onclick="adminDeleteLesson({{ d.msg_id }}, {{ d.title | tojson }}, this, false)">
-                    🗑 Dars va kanal faylini o'chirish
-                  </button>
-                </div>
-              {% endif %}
             </div>
             <div class="num-btns">
               {% for s in d.slides %}
@@ -1442,14 +1196,6 @@ WEB_TEMPLATE = """<!doctype html>
         <span id="captionText"><strong>{{ page_idx + 1 }} / {{ total }}</strong> — {{ slide.title }}</span>
         <button type="button" id="nextBtn" class="nav-btn primary" onclick="goPage(curIdx + 1)">Keyingi ➡️</button>
       </div>
-      {% if is_admin %}
-        <div class="admin-deck-footer">
-          <span style="color:#94a3b8; font-size:13px;">👑 Admin boshqaruvi (kanaldan ham o'chadi):</span>
-          <button type="button" class="web-btn danger" onclick="adminDeleteLesson({{ deck.msg_id }}, {{ deck.title | tojson }}, this, true)">
-            🗑 Dars va kanal faylini o'chirish
-          </button>
-        </div>
-      {% endif %}
     </div>
     <script>
       const DECK_TITLE = {{ deck.title | tojson }};
@@ -1598,6 +1344,7 @@ WEB_TEMPLATE = """<!doctype html>
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
+        // Tiniq va o'qishga zarar bermaydigan shaffoflik (28% qizil + yengil oq kontur)
         ctx.fillStyle = 'rgba(220, 38, 38, 0.28)';
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
         ctx.lineWidth = Math.max(2, Math.round(fontSize / 14));
@@ -1704,42 +1451,6 @@ WEB_TEMPLATE = """<!doctype html>
   {% endif %}
 </div>
 <script>
-  const PAGE_TOKEN = {{ token | default('') | tojson }};
-
-  async function adminDeleteLesson(msgId, title, btn, redirectHome) {
-    if (!confirm('"' + title + '" darsini ham vebdan, ham kanaldagi fayl bilan birga butunlay o\'chirmoqchimisiz?')) {
-      return;
-    }
-    const oldText = btn.innerHTML;
-    btn.disabled = true;
-    btn.textContent = '⏳ O\'chirilmoqda...';
-
-    try {
-      const resp = await fetch('/api/admin/delete_lesson', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ t: PAGE_TOKEN, msg_id: msgId })
-      });
-      const res = await resp.json();
-      if (res.ok) {
-        if (redirectHome) {
-          window.location.href = '/?t=' + encodeURIComponent(PAGE_TOKEN);
-        } else {
-          const row = document.getElementById('lesson-row-' + msgId);
-          if (row) row.remove();
-        }
-      } else {
-        alert('❌ Xatolik: ' + (res.error || 'O\'chirib bo\'lmadi'));
-        btn.disabled = false;
-        btn.innerHTML = oldText;
-      }
-    } catch (e) {
-      alert('❌ Server bilan aloqa uzildi.');
-      btn.disabled = false;
-      btn.innerHTML = oldText;
-    }
-  }
-
   function closeMiniApp() {
     const tg = window.Telegram && window.Telegram.WebApp;
     if (tg && typeof tg.close === 'function') {
@@ -1815,26 +1526,6 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     st = load_state()
     u = st["users"].get(str(tg_id))
     if u is None:
-        if tg_id == ADMIN_ID:
-            u = {
-                "uid": 1000,
-                "tg_id": ADMIN_ID,
-                "name": "Admin",
-                "username": "",
-                "phone": "",
-                "accepted_terms": True,
-                "unlocked_decks": [],
-                "quota": 999999,
-                "blocked": False,
-                "promo_fails": 0,
-                "promo_locked": False,
-                "views": 0,
-                "last_active": int(time.time()),
-                "joined_at": int(time.time())
-            }
-            st["users"][str(ADMIN_ID)] = u
-            save_state(st, sync_cloud=False)
-            return u, ""
         prompt_phone_on_tg(tg_id, "Siz hali ro'yxatdan o'tmagansiz.")
         return None, "Foydalanuvchi topilmadi. Botda /start bosib telefon raqamingizni ulashing."
 
@@ -1861,33 +1552,9 @@ def web_home():
 
     u, err = authorize_web_user(token, tg_hint_int)
     if u is None:
-        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err, token=token), 403
+        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err), 403
     decks = load_decks()
-    is_adm = (int(u["tg_id"]) == ADMIN_ID)
-    return render_template_string(WEB_TEMPLATE, mode="home", decks=decks, token=token, is_admin=is_adm)
-
-
-@app.route("/api/admin/delete_lesson", methods=["POST"])
-def api_admin_delete_lesson():
-    body = request.get_json(silent=True) or {}
-    token = str(body.get("t") or request.args.get("t") or "")
-    u, err = authorize_web_user(token)
-    if u is None or int(u.get("tg_id", 0)) != ADMIN_ID:
-        return jsonify({"ok": False, "error": "Faqat admin o'chira oladi"}), 403
-
-    try:
-        msg_id = int(body.get("msg_id", 0))
-    except (ValueError, TypeError):
-        msg_id = 0
-
-    if msg_id <= 0:
-        return jsonify({"ok": False, "error": "Noto'g'ri dars ID"}), 400
-
-    ok, title, note = delete_lesson_and_channel_file(msg_id)
-    if not ok:
-        return jsonify({"ok": False, "error": note}), 500
-
-    return jsonify({"ok": True, "title": title, "note": note})
+    return render_template_string(WEB_TEMPLATE, mode="home", decks=decks, token=token)
 
 
 @app.route("/health")
@@ -1898,9 +1565,7 @@ def web_health():
         "status": "ok",
         "decks": len(load_decks()),
         "ram_cached_slides": ram_imgs,
-        "daily_img_limit": DAILY_IMG_LIMIT,
-        "channel_id1": CHANNEL_ID1,
-        "channel_id2": CHANNEL_ID2
+        "daily_img_limit": DAILY_IMG_LIMIT
     })
 
 
@@ -1914,15 +1579,14 @@ def web_deck(msg_id: int):
 
     u, err = authorize_web_user(token, tg_hint_int)
     if u is None:
-        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err, token=token), 403
+        return render_template_string(WEB_TEMPLATE, mode="denied", reason=err), 403
 
     deck = get_deck_by_msg_id(msg_id)
     if deck is None:
         return render_template_string(
             WEB_TEMPLATE,
             mode="denied",
-            reason="Bu dars kanaldan o'chirilgan yoki topilmadi.",
-            token=token
+            reason="Bu dars kanaldan o'chirilgan yoki topilmadi."
         ), 404
 
     tg_id = int(u["tg_id"])
@@ -1932,23 +1596,20 @@ def web_deck(msg_id: int):
             return render_template_string(
                 WEB_TEMPLATE,
                 mode="denied",
-                reason="🔴 Qizil tugma yoqilgan! Darslarni ko'rish uchun Telegram botda promo-kod kiriting.",
-                token=token
+                reason="🔴 Qizil tugma yoqilgan! Darslarni ko'rish uchun Telegram botda promo-kod kiriting."
             ), 403
         if int(msg_id) not in unlocked:
             return render_template_string(
                 WEB_TEMPLATE,
                 mode="denied",
-                reason="Bu dars hali ochilmagan. Telegram bot menyusidan darsni oching yoki promo-kod kiriting.",
-                token=token
+                reason="Bu dars hali ochilmagan. Telegram bot menyusidan darsni oching yoki promo-kod kiriting."
             ), 403
 
     if not hydrate_deck_images_if_needed(msg_id):
         return render_template_string(
             WEB_TEMPLATE,
             mode="denied",
-            reason="Bu dars kanaldan o'chirilgani sababli ro'yxatdan olib tashlandi.",
-            token=token
+            reason="Bu dars kanaldan o'chirilgani sababli ro'yxatdan olib tashlandi."
         ), 404
 
     deck = get_deck_by_msg_id(msg_id)
@@ -1973,8 +1634,7 @@ def web_deck(msg_id: int):
         page_idx=page_idx,
         total=len(slides),
         user_uid=u.get("uid", 0),
-        token=token,
-        is_admin=(tg_id == ADMIN_ID)
+        token=token
     )
 
 
@@ -2059,7 +1719,7 @@ def toggle_red_dot() -> bool:
     st = load_state()
     new_val = not bool(st.get("red_button_active", False))
     st["red_button_active"] = new_val
-    save_state(st, sync_cloud=True)
+    save_state(st)
     return new_val
 
 
@@ -2075,7 +1735,7 @@ def admin_reply_kb() -> ReplyKeyboardMarkup:
     kb.row(KeyboardButton("📊 Statistika"), KeyboardButton("🔥 Eng ko'p o'qilganlar"))
     kb.row(KeyboardButton("👥 Faollar"), KeyboardButton("🎫 Faol promokodlar"))
     kb.row(KeyboardButton("🔄 Reset statistika"), KeyboardButton(_red_dot_label()))
-    kb.row(KeyboardButton("🔍 ID tekshirish va bloklash"), KeyboardButton("💾 Baza backup"))
+    kb.row(KeyboardButton("🔍 ID tekshirish va bloklash"))
     return kb
 
 
@@ -2221,7 +1881,7 @@ def on_contact_shared(message):
         )
         return
 
-    get_or_create_user(message.from_user)
+    u = get_or_create_user(message.from_user)
     st = load_state()
     key = str(message.from_user.id)
     phone = contact.phone_number
@@ -2230,7 +1890,7 @@ def on_contact_shared(message):
     st["users"][key]["phone"] = phone
     st["users"][key]["accepted_terms"] = True
     st["users"][key]["last_active"] = int(time.time())
-    save_state(st, sync_cloud=True)
+    save_state(st)
 
     u = st["users"][key]
     kb = admin_reply_kb() if message.from_user.id == ADMIN_ID else user_reply_kb()
@@ -2339,31 +1999,12 @@ def cmd_sync_channel(message):
     if not is_admin(message):
         return
     removed = verify_channel_posts_alive()
-    sync_backup_to_channel2()
     decks = load_decks()
     bot.send_message(
         message.chat.id,
-        f"🔄 **Kanallar bilan sinxronlandi!**\n"
+        f"🔄 **Kanal bilan sinxronlandi!**\n"
         f"🗑 O'chirilgan darslar: **{removed} ta**\n"
-        f"📚 Faol darslar: **{len(decks)} ta**\n"
-        f"💾 2-kanal backup fayli yangilandi.",
-        parse_mode="Markdown"
-    )
-
-
-@bot.message_handler(func=lambda m: is_admin(m) and m.text == "💾 Baza backup")
-def admin_manual_backup(message):
-    if not CHANNEL_ID2:
-        bot.send_message(message.chat.id, "⚠️ `CHANNEL_ID2` sozlanmagan (Environment variables'ga qo'shing).", parse_mode="Markdown")
-        return
-    sync_backup_to_channel2()
-    st = load_state()
-    bot.send_message(
-        message.chat.id,
-        f"✅ **Baza va statistika 2-kanalga (`{CHANNEL_ID2}`) saqlandi!**\n"
-        f"👥 Obunachilar: **{len(st.get('users', {}))} ta**\n"
-        f"📚 Darslar: **{len(load_decks())} ta**\n"
-        f"👁 Ko'rishlar: **{st.get('total_views', 0)}**",
+        f"📚 Faol darslar: **{len(decks)} ta**",
         parse_mode="Markdown"
     )
 
@@ -2387,15 +2028,8 @@ def cmd_del_deck(message):
         return
 
     msg_id = int(decks[idx].get("msg_id", 0))
-    ok, title, note = delete_lesson_and_channel_file(msg_id)
-    if ok:
-        bot.send_message(
-            message.chat.id,
-            f"✅ **{esc_md(title)}** darsi o'chirildi ({esc_md(note)}).",
-            parse_mode="Markdown"
-        )
-    else:
-        bot.send_message(message.chat.id, f"❌ Xatolik: {esc_md(note)}", parse_mode="Markdown")
+    title = remove_deck_by_msg_id(msg_id)
+    bot.send_message(message.chat.id, f"✅ **{esc_md(title)}** darsi server ro'yxati va xotirasidan o'chirildi.", parse_mode="Markdown")
 
 
 def _promo_count_kb() -> InlineKeyboardMarkup:
@@ -2435,7 +2069,7 @@ def create_promo_code(custom_code: str = "", bonus: int = 10, max_uses: int = 1)
         "used_by": [],
         "created_at": int(time.time())
     }
-    save_state(st, sync_cloud=True)
+    save_state(st)
     return code
 
 
@@ -2649,31 +2283,6 @@ def send_admin_user_inspection(chat_id: int, uid: int):
     bot.send_message(chat_id, text, reply_markup=_user_inspection_kb(u), parse_mode="Markdown")
 
 
-@bot.message_handler(content_types=["document"])
-def on_private_document(message):
-    """Admin botga backup JSON faylini qayta tashlasa ham o'qib tiklaydi."""
-    if not is_admin(message) or not message.document:
-        return
-    fname = (message.document.file_name or "").lower()
-    if not fname.endswith(".json"):
-        return
-    try:
-        f_info = bot.get_file(message.document.file_id)
-        raw = bot.download_file(f_info.file_path)
-        ok, info = apply_backup_payload(raw)
-        if ok:
-            sync_backup_to_channel2()
-            bot.send_message(
-                message.chat.id,
-                f"✅ **JSON baza faylidan ma'lumotlar tiklandi va 2-kanalga sinxronlandi!**\n{esc_md(info)}",
-                parse_mode="Markdown"
-            )
-        else:
-            bot.send_message(message.chat.id, f"❌ {esc_md(info)}")
-    except Exception as e:
-        bot.send_message(message.chat.id, f"❌ Faylni o'qishda xatolik: {e}")
-
-
 @bot.message_handler(content_types=["photo"])
 def on_private_photo(message):
     if not is_admin(message):
@@ -2754,7 +2363,7 @@ def on_private_text(message):
                 u_db["promo_fails"] = fails
                 if fails >= PROMO_MAX_ATTEMPTS:
                     u_db["promo_locked"] = True
-                    save_state(st, sync_cloud=True)
+                    save_state(st)
                     user_steps.pop(uid_tg, None)
                     bot.send_message(
                         message.chat.id,
@@ -2773,7 +2382,7 @@ def on_private_text(message):
                         except Exception:
                             pass
                     return
-                save_state(st, sync_cloud=False)
+                save_state(st)
                 remain_tries = PROMO_MAX_ATTEMPTS - fails
                 bot.send_message(
                     message.chat.id,
@@ -2802,7 +2411,7 @@ def on_private_text(message):
         promo["used_by"] = used_by
         u_db["quota"] = int(u_db.get("quota", 2)) + bonus
         u_db["promo_fails"] = 0
-        save_state(st, sync_cloud=True)
+        save_state(st)
 
         bot.send_message(
             message.chat.id,
@@ -2862,11 +2471,13 @@ def on_private_text(message):
                     parse_mode="Markdown"
                 )
                 return
+            # Holatni saqlab qolamiz: admin 1002 dan keyin darhol 1003, 1005 ni ham yozishi mumkin
             user_steps[ADMIN_ID] = {"step": "admin_inspect_id"}
             for target_uid in uids:
                 send_admin_user_inspection(message.chat.id, target_uid)
             return
 
+    # Admin tugmani qayta bosmasdan ham to'g'ridan-to'g'ri 1002 / 1003 / 1005 yozsa ham tekshirish
     if is_admin(message) and state_info is None:
         if re.fullmatch(r"[\s,;:#idID\-]*\d{4,9}(?:[\s,;:#idID\-]+\d{4,9})*[\s,;]*", txt):
             uids = _extract_unique_uids(txt)
@@ -2895,7 +2506,7 @@ def on_callback(call):
         if key in st["users"]:
             st["users"][key]["accepted_terms"] = True
             st["users"][key]["last_active"] = int(time.time())
-            save_state(st, sync_cloud=True)
+            save_state(st)
             u = st["users"][key]
 
         bot.answer_callback_query(call.id, "✅ Shartlar qabul qilindi!")
@@ -3045,7 +2656,7 @@ def on_callback(call):
         u_db["last_active"] = int(time.time())
         st["deck_views"][str(msg_id)] = int(st["deck_views"].get(str(msg_id), 0)) + 1
         st["total_views"] = int(st.get("total_views", 0)) + 1
-        save_state(st, sync_cloud=True)
+        save_state(st)
 
         bot.answer_callback_query(call.id, "✅ Dars ochildi!")
         try:
@@ -3145,7 +2756,7 @@ def on_callback(call):
                 kept_promos[code] = p
             st["promos"] = kept_promos
 
-            save_state(st, sync_cloud=True)
+            save_state(st)
             bot.answer_callback_query(call.id, "✅ Tozalash yakunlandi!")
             bot.edit_message_text(
                 f"🔄 **Reset va tozalash muvaffaqiyatli yakunlandi!**\n\n"
@@ -3178,7 +2789,7 @@ def on_callback(call):
                     return
                 st = load_state()
                 st["users"][key]["blocked"] = True
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"⛔ ID:{uid} bloklandi!", show_alert=True)
                 bot.edit_message_text(
@@ -3201,7 +2812,7 @@ def on_callback(call):
                 st["users"][key]["blocked"] = False
                 st["users"][key]["promo_locked"] = False
                 st["users"][key]["promo_fails"] = 0
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"✅ ID:{uid} blokdan chiqarildi!", show_alert=True)
                 bot.edit_message_text(
@@ -3223,7 +2834,7 @@ def on_callback(call):
                 st = load_state()
                 st["users"][key]["promo_locked"] = False
                 st["users"][key]["promo_fails"] = 0
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 u_updated = st["users"][key]
                 bot.answer_callback_query(call.id, f"🔓 ID:{uid} promo bloki ochildi!", show_alert=True)
                 bot.edit_message_text(
@@ -3287,7 +2898,7 @@ def on_callback(call):
                     return
                 st = load_state()
                 removed = st["users"].pop(key, None)
-                save_state(st, sync_cloud=True)
+                save_state(st)
                 bot.answer_callback_query(call.id, f"🗑 ID:{uid} bazadan o'chirildi!", show_alert=True)
                 bot.edit_message_text(
                     f"🗑 **Foydalanuvchi bazadan o'chirildi!**\n"
@@ -3303,7 +2914,7 @@ def on_callback(call):
     bot.answer_callback_query(call.id)
 
 
-# ==================== SILENT CHANNEL AUTO-UPLOAD & CHANNEL_ID2 RESTORE ====================
+# ==================== SILENT CHANNEL AUTO-UPLOAD ====================
 
 def build_channel_upload_table() -> str:
     decks = load_decks()
@@ -3406,49 +3017,20 @@ def handle_channel_material_bg(message):
         print(f"[Channel material error]: {e}")
 
 
-def handle_channel2_backup_restore(message):
-    """CHANNEL_ID2 ga avangard_backup.json qayta tashlanganda bot uni o'qib, ma'lumotlarni tiklaydi."""
-    try:
-        doc_obj = message.document
-        if not doc_obj or not (doc_obj.file_name or "").lower().endswith(".json"):
-            return
-        file_info = bot.get_file(doc_obj.file_id)
-        raw_bytes = bot.download_file(file_info.file_path)
-        ok, info = apply_backup_payload(raw_bytes, source_msg_id=int(message.message_id))
-        if ok:
-            try:
-                bot.pin_chat_message(chat_id=CHANNEL_ID2, message_id=message.message_id, disable_notification=True)
-            except Exception:
-                pass
-            if ADMIN_ID:
-                try:
-                    bot.send_message(
-                        ADMIN_ID,
-                        f"✅ **2-kanaldan (`CHANNEL_ID2`) JSON baza o'qildi va tiklandi!**\n{esc_md(info)}",
-                        parse_mode="Markdown"
-                    )
-                except Exception:
-                    pass
-    except Exception as e:
-        print(f"[CHANNEL_ID2 restore error]: {e}")
-
-
 @bot.channel_post_handler(content_types=["photo", "document"])
 def on_channel_material(message):
-    if message.chat.id == CHANNEL_ID1:
-        threading.Thread(target=handle_channel_material_bg, args=(message,), daemon=True).start()
-    elif CHANNEL_ID2 and message.chat.id == CHANNEL_ID2 and message.document:
-        threading.Thread(target=handle_channel2_backup_restore, args=(message,), daemon=True).start()
+    if message.chat.id != CHANNEL_ID:
+        return
+    threading.Thread(target=handle_channel_material_bg, args=(message,), daemon=True).start()
 
 
 if __name__ == "__main__":
     load_state()
     load_decks_meta()
-    restore_backup_from_channel2_on_startup()
     verify_channel_posts_alive()
     threading.Thread(target=channel_sync_loop, daemon=True).start()
     t = threading.Thread(target=run_web, daemon=True)
     t.start()
     print(f"Web sahifa ishga tushdi: http://127.0.0.1:{WEB_PORT} (Public/LAN: {base_web_url()})")
-    print(f"Bot ishga tushdi (CHANNEL_ID1={CHANNEL_ID1}, CHANNEL_ID2={CHANNEL_ID2})...")
+    print("Bot ishga tushdi (CHANNEL_ID sinxronlangan rejim)...")
     bot.infinity_polling(allowed_updates=["message", "callback_query", "channel_post"])
