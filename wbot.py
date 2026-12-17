@@ -3033,4 +3033,25 @@ if __name__ == "__main__":
     t.start()
     print(f"Web sahifa ishga tushdi: http://127.0.0.1:{WEB_PORT} (Public/LAN: {base_web_url()})")
     print("Bot ishga tushdi (CHANNEL_ID sinxronlangan rejim)...")
-    bot.infinity_polling(allowed_updates=["message", "callback_query", "channel_post"])
+    try:
+        bot.remove_webhook()
+        time.sleep(1)
+    except Exception as e:
+        print(f"[remove_webhook error]: {e}")
+
+    while True:
+        try:
+            bot.infinity_polling(
+                timeout=20,
+                long_polling_timeout=20,
+                skip_pending=True,
+                allowed_updates=["message", "callback_query", "channel_post"]
+            )
+        except Exception as e:
+            err_txt = str(e)
+            if "409" in err_txt or "Conflict" in err_txt:
+                print("[409 Conflict] Boshqa bot nusxasi yopilishi kutilmoqda (5 soniya)...")
+                time.sleep(5)
+            else:
+                print(f"[Polling error]: {e}")
+                time.sleep(3)
