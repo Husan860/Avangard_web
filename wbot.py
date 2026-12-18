@@ -18,6 +18,7 @@ from telebot.types import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     WebAppInfo,
+    InputMediaDocument,
 )
 from flask import Flask, Response, render_template_string, redirect, url_for, request, jsonify
 from PIL import Image, ImageDraw, ImageFont
@@ -75,6 +76,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.path.join(BASE_DIR, "tmp_docs")
 STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 DECKS_META_FILE = os.path.join(BASE_DIR, "decks_meta.json")
+BACKUP_FILE = os.path.join(BASE_DIR, "bot_backup.json")
+BACKUP_PINNED_MSG_ID = 0
+_backup_dirty = False
+_backup_worker_running = False
+_backup_flag_lock = threading.Lock()
 
 os.makedirs(TMP_DIR, exist_ok=True)
 
@@ -215,36 +221,189 @@ def load_state() -> dict:
             return default_state()
 
 
-def backup_file_to_channel(file_path: str, caption_tag: str):
-    """bot_state.json yoki decks_meta.json ni 2-kanalga doimiy saqlab qo'yadi."""
-    if not CHANNEL_ID2 or not os.path.exists(file_path):
+def _read_json_safe(path: str, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _build_combined_backup_bytes() -> tuple[bytes, int, int]:
+    """bot_state.json va decks_meta.json ni bitta bot_backup.json ga birlashtiradi."""
+    with state_lock:
+        st_data = _read_json_safe(STATE_FILE, default_state())
+    with mem_lock:
+        decks_data = _read_json_safe(DECKS_META_FILE, [])
+
+    payload = {
+        "version": 1,
+        "updated_at": int(time.time()),
+        "state": st_data,
+        "decks": decks_data,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    try:
+        with open(BACKUP_FILE, "wb") as f:
+            f.write(raw)
+    except Exception:
+        pass
+    users_cnt = len(st_data.get("users", {})) if isinstance(st_data, dict) else 0
+    decks_cnt = len(decks_data) if isinstance(decks_data, list) else 0
+    return raw, users_cnt, decks_cnt
+
+
+def _sync_single_pinned_backup():
+    """
+    2-kanalda (CHANNEL_ID2) bitta bot_backup.json faylini qadab (pin) qo'yadi
+    va keyingi barcha o'zgarishlarda o'sha bitta xabarni qayta tahrirlab boradi.
+    """
+    global BACKUP_PINNED_MSG_ID
+    if not CHANNEL_ID2:
         return
+
     with BACKUP_SYNC_LOCK:
         try:
-            with open(file_path, "rb") as f:
-                bot.send_document(
-                    CHANNEL_ID2,
-                    f,
-                    caption=f"{caption_tag} | {time.strftime('%Y-%m-%d %H:%M:%S')}"
-                )
+            raw, users_cnt, decks_cnt = _build_combined_backup_bytes()
+            caption = (
+                f"#BOT_BACKUP_JSON | Darslar: {decks_cnt} | "
+                f"Foydalanuvchilar: {users_cnt} | {time.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+
+            # Agar hali pinned_msg_id noma'lum bo'lsa, kanaldan tekshirib olamiz
+            if not BACKUP_PINNED_MSG_ID:
+                try:
+                    chat = bot.get_chat(CHANNEL_ID2)
+                    pm = getattr(chat, "pinned_message", None)
+                    if pm and getattr(pm, "document", None):
+                        BACKUP_PINNED_MSG_ID = int(pm.message_id)
+                except Exception as e:
+                    print(f"[Backup get_chat error]: {e}")
+
+            # 1) Agar qadalgan xabar mavjud bo'lsa — uni qayta tahrirlaymiz
+            if BACKUP_PINNED_MSG_ID:
+                try:
+                    bio = io.BytesIO(raw)
+                    bio.name = "bot_backup.json"
+                    media = InputMediaDocument(media=bio, caption=caption)
+                    bot.edit_message_media(
+                        media=media,
+                        chat_id=CHANNEL_ID2,
+                        message_id=BACKUP_PINNED_MSG_ID
+                    )
+                    return
+                except Exception as e:
+                    err_l = str(e).lower()
+                    if "message is not modified" in err_l:
+                        return
+                    print(f"[Backup edit error msg_id={BACKUP_PINNED_MSG_ID}]: {e}")
+                    # Agar qadalgan xabar o'chirib yuborilgan bo'lsa, yangisini tashlaymiz
+                    if "message to edit not found" in err_l or "message_id_invalid" in err_l:
+                        BACKUP_PINNED_MSG_ID = 0
+                    else:
+                        return
+
+            # 2) Birinchi marta bitta JSON fayl tashlab, kanalga qadab (pin) qo'yamiz
+            bio = io.BytesIO(raw)
+            bio.name = "bot_backup.json"
+            sent = bot.send_document(CHANNEL_ID2, bio, caption=caption)
+            BACKUP_PINNED_MSG_ID = int(sent.message_id)
+            try:
+                bot.pin_chat_message(CHANNEL_ID2, BACKUP_PINNED_MSG_ID, disable_notification=True)
+            except Exception as pe:
+                print(f"[Backup pin error]: {pe}")
         except Exception as e:
-            print(f"[Backup error ({caption_tag})]: {e}")
+            print(f"[Backup sync error]: {e}")
+
+
+def _backup_worker():
+    global _backup_dirty, _backup_worker_running
+    while True:
+        # Ketma-ket tez-tez o'zgarishlarni bitta tahrirga jamlaymiz
+        time.sleep(1.5)
+        with _backup_flag_lock:
+            _backup_dirty = False
+        _sync_single_pinned_backup()
+        with _backup_flag_lock:
+            if not _backup_dirty:
+                _backup_worker_running = False
+                return
+
+
+def schedule_backup_sync():
+    global _backup_dirty, _backup_worker_running
+    if not CHANNEL_ID2:
+        return
+    with _backup_flag_lock:
+        _backup_dirty = True
+        if _backup_worker_running:
+            return
+        _backup_worker_running = True
+    threading.Thread(target=_backup_worker, daemon=True).start()
 
 
 def backup_state_async():
-    threading.Thread(
-        target=backup_file_to_channel,
-        args=(STATE_FILE, "#BOT_STATE_BACKUP"),
-        daemon=True
-    ).start()
+    schedule_backup_sync()
 
 
 def backup_decks_meta_async():
-    threading.Thread(
-        target=backup_file_to_channel,
-        args=(DECKS_META_FILE, "#DECKS_META_BACKUP"),
-        daemon=True
-    ).start()
+    schedule_backup_sync()
+
+
+def restore_backup_from_pinned_channel() -> bool:
+    """
+    Server o'chib yonganda (yoki Render qayta ishga tushganda) 2-kanalda qadalgan
+    yagona bot_backup.json faylini yuklab olib, barcha darslar va foydalanuvchilarni tiklaydi.
+    """
+    global BACKUP_PINNED_MSG_ID
+    if not CHANNEL_ID2:
+        return False
+    try:
+        chat = bot.get_chat(CHANNEL_ID2)
+        pm = getattr(chat, "pinned_message", None)
+        if not pm or not getattr(pm, "document", None):
+            print("[Restore] 2-kanalda qadalgan JSON topilmadi (yangi baza bilan boshlanadi).")
+            return False
+
+        BACKUP_PINNED_MSG_ID = int(pm.message_id)
+        doc = pm.document
+        file_info = bot.get_file(doc.file_id)
+        raw_bytes = bot.download_file(file_info.file_path)
+        data = json.loads(raw_bytes.decode("utf-8"))
+
+        restored_decks = 0
+        restored_users = 0
+
+        if isinstance(data, dict) and ("state" in data or "decks" in data):
+            st_data = data.get("state")
+            decks_data = data.get("decks")
+            if isinstance(st_data, dict):
+                with state_lock:
+                    with open(STATE_FILE, "w", encoding="utf-8") as f:
+                        json.dump(st_data, f, ensure_ascii=False, indent=2)
+                restored_users = len(st_data.get("users", {}))
+            if isinstance(decks_data, list):
+                with mem_lock:
+                    with open(DECKS_META_FILE, "w", encoding="utf-8") as f:
+                        json.dump(decks_data, f, ensure_ascii=False, indent=2)
+                restored_decks = len(decks_data)
+            print(
+                f"[Restore] 2-kanaldagi qadalgan JSONdan tiklandi: "
+                f"{restored_decks} ta dars, {restored_users} ta foydalanuvchi (msg_id={BACKUP_PINNED_MSG_ID})."
+            )
+            return True
+        elif isinstance(data, list):
+            # Agar eski formatdagi decks_meta.json qadalgan bo'lsa ham tiklab oladi
+            with mem_lock:
+                with open(DECKS_META_FILE, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            print(f"[Restore] Qadalgan decks_meta.json dan {len(data)} ta dars tiklandi.")
+            return True
+    except Exception as e:
+        print(f"[Restore pinned backup error]: {e}")
+    return False
 
 
 def save_state(st: dict):
@@ -1684,10 +1843,10 @@ WEB_TEMPLATE = """<!doctype html>
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        // Doimiy pushti to'r (40% shaffoflik, blursiz, har bir foydalanuvchining o'z ID raqami)
+        // Doimiy pushti to'r (30% shaffoflik, blursiz, har bir foydalanuvchining o'z ID raqami)
         ctx.shadowBlur = 0;
         ctx.shadowColor = 'transparent';
-        ctx.fillStyle = 'rgba(236, 72, 153, 0.40)';
+        ctx.fillStyle = 'rgba(236, 72, 153, 0.30)';
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
         ctx.lineWidth = Math.max(1.5, Math.round(fontSize / 18));
 
@@ -3591,6 +3750,8 @@ def on_channel_material(message):
 
 
 if __name__ == "__main__":
+    # 0. Server o'chib yonganda 2-kanaldagi qadalgan yagona JSONdan darslar va bazani tiklaymiz
+    restore_backup_from_pinned_channel()
     load_state()
     load_decks_meta()
 
