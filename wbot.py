@@ -217,13 +217,13 @@ def load_state() -> dict:
 
 def backup_file_to_channel(file_path: str, caption_tag: str):
     """bot_state.json yoki decks_meta.json ni 2-kanalga doimiy saqlab qo'yadi."""
-    if not CHANNEL_ID12 or not os.path.exists(file_path):
+    if not CHANNEL_ID2 or not os.path.exists(file_path):
         return
     with BACKUP_SYNC_LOCK:
         try:
             with open(file_path, "rb") as f:
                 bot.send_document(
-                    CHANNEL_ID12,
+                    CHANNEL_ID2,
                     f,
                     caption=f"{caption_tag} | {time.strftime('%Y-%m-%d %H:%M:%S')}"
                 )
@@ -347,16 +347,16 @@ def make_deck_link(tg_id: int, msg_id: int, page: int = 0) -> str:
 # ==================== 2-KANALDAGI NOFAOL OBUNACHILARNI 1 OYDA AVTOMATIK O'CHIRISH ====================
 
 def kick_user_from_second_channel(tg_id: int) -> bool:
-    """Foydalanuvchi 2-kanalda (CHANNEL_ID12) obunachi bo'lsa, uni kanaldan chiqarib yuboradi."""
-    if not CHANNEL_ID12 or not tg_id or tg_id == ADMIN_ID:
+    """Foydalanuvchi 2-kanalda (CHANNEL_ID2) obunachi bo'lsa, uni kanaldan chiqarib yuboradi."""
+    if not CHANNEL_ID2 or not tg_id or tg_id == ADMIN_ID:
         return False
     try:
-        member = bot.get_chat_member(CHANNEL_ID12, int(tg_id))
+        member = bot.get_chat_member(CHANNEL_ID2, int(tg_id))
         status = getattr(member, "status", "")
         if status in ("member", "restricted"):
-            bot.ban_chat_member(CHANNEL_ID12, int(tg_id))
+            bot.ban_chat_member(CHANNEL_ID2, int(tg_id))
             # Qayta qo'shila olishi uchun unban qilib qo'yamiz (kick)
-            bot.unban_chat_member(CHANNEL_ID12, int(tg_id), only_if_banned=True)
+            bot.unban_chat_member(CHANNEL_ID2, int(tg_id), only_if_banned=True)
             return True
     except Exception as e:
         err = str(e).lower()
@@ -368,7 +368,7 @@ def kick_user_from_second_channel(tg_id: int) -> bool:
 def cleanup_inactive_subscribers(notify_admin: bool = False) -> tuple[int, int]:
     """
     1 oy (INACTIVE_DAYS_LIMIT kun) dan beri faol bo'lmagan obunachilarni:
-    1) 2-kanaldan (CHANNEL_ID12) chiqarib yuboradi;
+    1) 2-kanaldan (CHANNEL_ID2) chiqarib yuboradi;
     2) bot_state.json bazasidan o'chiradi (bloklanganlar va admin saqlanadi).
     Qaytaradi: (bazadan_ochirilganlar, 2_kanaldan_ochirilganlar)
     """
@@ -1295,14 +1295,41 @@ WEB_TEMPLATE = """<!doctype html>
     .num-btn.active { background: #16a34a; }
     .slide-stage {
       position: relative;
-      width: 100%; min-height: 260px; border-radius: 12px; overflow: hidden;
+      width: 100%; min-height: 280px; border-radius: 12px; overflow: hidden;
       border: 1px solid #334155; background: #020617;
       display: flex; align-items: center; justify-content: center;
-      touch-action: pan-y;
+      touch-action: none;
+      cursor: zoom-in;
+    }
+    .slide-stage.zoomed {
+      cursor: grab;
+    }
+    .slide-stage.dragging {
+      cursor: grabbing;
     }
     .viewer-canvas {
       width: 100%; max-height: 78vh; object-fit: contain; display: block;
       pointer-events: none;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+    .zoom-controls {
+      position: absolute;
+      bottom: 10px; right: 10px; z-index: 15;
+      display: flex; align-items: center; gap: 6px;
+      background: rgba(15, 23, 42, 0.82);
+      border: 1px solid #334155;
+      padding: 5px 8px; border-radius: 10px;
+      backdrop-filter: blur(4px);
+    }
+    .zoom-btn {
+      background: #1e293b; color: #f8fafc; border: 1px solid #475569;
+      border-radius: 7px; min-width: 32px; height: 30px; padding: 0 8px;
+      font-size: 14px; font-weight: 700; cursor: pointer;
+    }
+    .zoom-btn:hover { background: #334155; }
+    .zoom-level {
+      color: #f472b6; font-size: 12px; font-weight: 700; min-width: 42px; text-align: center;
     }
 
     .loader-pill {
@@ -1328,8 +1355,8 @@ WEB_TEMPLATE = """<!doctype html>
     }
     .status-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
     .id-pill {
-      display: inline-block; background: #0f172a; border: 1px solid #334155;
-      color: #38bdf8; font-weight: 700; padding: 4px 10px; border-radius: 8px;
+      display: inline-block; background: #0f172a; border: 1px solid rgba(236, 72, 153, 0.55);
+      color: #f472b6; font-weight: 700; padding: 4px 10px; border-radius: 8px;
       font-size: 13px;
     }
     .cache-pill {
@@ -1463,6 +1490,12 @@ WEB_TEMPLATE = """<!doctype html>
       <div class="slide-stage" id="slideStage">
         <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
         <canvas id="slideCanvas" class="viewer-canvas"></canvas>
+        <div class="zoom-controls" id="zoomControls" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
+          <button type="button" class="zoom-btn" onclick="zoomStep(-0.5)" title="Uzoqlashtirish">➖</button>
+          <span class="zoom-level" id="zoomLevel">100%</span>
+          <button type="button" class="zoom-btn" onclick="zoomStep(0.5)" title="Yaqinlashtirish">➕</button>
+          <button type="button" class="zoom-btn" onclick="resetZoom()" title="Asl o'lcham">1:1</button>
+        </div>
       </div>
       <div class="nav-bar">
         <button type="button" id="prevBtn" class="nav-btn" onclick="goPage(curIdx - 1)">⬅️ Oldingi</button>
@@ -1651,9 +1684,12 @@ WEB_TEMPLATE = """<!doctype html>
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        ctx.fillStyle = 'rgba(220, 38, 38, 0.28)';
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
-        ctx.lineWidth = Math.max(2, Math.round(fontSize / 14));
+        // Pushti rangli, tiniq va pastroq shaffoflikdagi (blursiz) watermark
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+        ctx.fillStyle = 'rgba(236, 72, 153, 0.19)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+        ctx.lineWidth = 1;
 
         const stepX = Math.max(260, Math.round(canvas.width / 3.1));
         const stepY = Math.max(185, Math.round(canvas.height / 4.2));
@@ -1686,6 +1722,7 @@ WEB_TEMPLATE = """<!doctype html>
 
       async function goPage(idx) {
         if (idx < 0 || idx >= SLIDES.length) return;
+        if (typeof resetZoom === 'function') resetZoom();
         curIdx = idx;
         const s = SLIDES[curIdx];
         const loader = document.getElementById('loaderPill');
@@ -1732,17 +1769,186 @@ WEB_TEMPLATE = """<!doctype html>
         document.getElementById('cacheStatus').textContent = '✅ Barcha sahifalar telefon xotirasida tayyor';
       }
 
-      let touchStartX = 0;
+      // ===== 3. HAR BIR NUQTANI YAQINLASHTIRISH (PINCH, WHEEL, DOUBLE-TAP, PAN) =====
       const stageEl = document.getElementById('slideStage');
-      stageEl.addEventListener('touchstart', (e) => {
-        if (e.changedTouches && e.changedTouches.length) {
-          touchStartX = e.changedTouches[0].clientX;
+      const canvasEl = document.getElementById('slideCanvas');
+      const zoomLevelEl = document.getElementById('zoomLevel');
+      const MIN_SCALE = 1;
+      const MAX_SCALE = 5;
+      let zoomScale = 1;
+      let panX = 0;
+      let panY = 0;
+
+      function clampPan() {
+        const w = canvasEl.offsetWidth || stageEl.clientWidth;
+        const h = canvasEl.offsetHeight || stageEl.clientHeight;
+        if (zoomScale <= 1.001) {
+          zoomScale = 1;
+          panX = 0;
+          panY = 0;
+          return;
         }
-      }, { passive: true });
+        const minX = w - w * zoomScale;
+        const minY = h - h * zoomScale;
+        panX = Math.min(0, Math.max(minX, panX));
+        panY = Math.min(0, Math.max(minY, panY));
+      }
+
+      function applyTransform() {
+        clampPan();
+        canvasEl.style.transform = 'translate3d(' + panX.toFixed(1) + 'px, ' + panY.toFixed(1) + 'px, 0) scale(' + zoomScale.toFixed(3) + ')';
+        if (zoomLevelEl) {
+          zoomLevelEl.textContent = Math.round(zoomScale * 100) + '%';
+        }
+        stageEl.classList.toggle('zoomed', zoomScale > 1.01);
+      }
+
+      function zoomAtClientPoint(newScale, clientX, clientY) {
+        const rect = canvasEl.getBoundingClientRect();
+        // Transformatsiyadan oldingi canvas bazaviy koordinatasi (stage ichida)
+        const baseLeft = rect.left - panX;
+        const baseTop = rect.top - panY;
+        const clampedScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, newScale));
+        if (clampedScale === zoomScale) return;
+
+        // Bosilgan/tanlangan nuqtani canvas ichidagi asl koordinataga o'girish
+        const localX = (clientX - baseLeft - panX) / zoomScale;
+        const localY = (clientY - baseTop - panY) / zoomScale;
+
+        zoomScale = clampedScale;
+        panX = (clientX - baseLeft) - localX * zoomScale;
+        panY = (clientY - baseTop) - localY * zoomScale;
+        applyTransform();
+      }
+
+      function zoomStep(delta) {
+        const rect = stageEl.getBoundingClientRect();
+        zoomAtClientPoint(zoomScale + delta, rect.left + rect.width / 2, rect.top + rect.height / 2);
+      }
+
+      function resetZoom() {
+        zoomScale = 1;
+        panX = 0;
+        panY = 0;
+        applyTransform();
+      }
+
+      // Sichqoncha g'ildiragi bilan aynan kursor turgan nuqtani yaqinlashtirish
+      stageEl.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+        zoomAtClientPoint(zoomScale * factor, e.clientX, e.clientY);
+      }, { passive: false });
+
+      // Ikki marta bosish (desktop) bilan aynan o'sha nuqtani yaqinlashtirish / qaytarish
+      stageEl.addEventListener('dblclick', (e) => {
+        if (e.target.closest('#zoomControls')) return;
+        e.preventDefault();
+        if (zoomScale > 1.2) resetZoom();
+        else zoomAtClientPoint(2.6, e.clientX, e.clientY);
+      });
+
+      // Sichqoncha bilan surish (pan)
+      let isMouseDragging = false;
+      let dragStartX = 0, dragStartY = 0, dragOrigX = 0, dragOrigY = 0;
+      stageEl.addEventListener('mousedown', (e) => {
+        if (e.target.closest('#zoomControls')) return;
+        if (zoomScale <= 1.01) return;
+        isMouseDragging = true;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        dragOrigX = panX;
+        dragOrigY = panY;
+        stageEl.classList.add('dragging');
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (!isMouseDragging) return;
+        panX = dragOrigX + (e.clientX - dragStartX);
+        panY = dragOrigY + (e.clientY - dragStartY);
+        applyTransform();
+      });
+      window.addEventListener('mouseup', () => {
+        if (!isMouseDragging) return;
+        isMouseDragging = false;
+        stageEl.classList.remove('dragging');
+      });
+
+      // Mobil: 2 barmoq (pinch-to-zoom aynan barmoqlar orasidagi nuqtaga), 1 barmoq (surish/swipe), 2 marta tegish (double-tap)
+      let pinchActive = false;
+      let pinchStartDist = 0;
+      let pinchStartScale = 1;
+      let touchPanActive = false;
+      let touchStartX = 0, touchStartY = 0;
+      let touchOrigPanX = 0, touchOrigPanY = 0;
+      let lastTapTime = 0, lastTapX = 0, lastTapY = 0;
+
+      function touchDistance(t1, t2) {
+        const dx = t2.clientX - t1.clientX;
+        const dy = t2.clientY - t1.clientY;
+        return Math.hypot(dx, dy);
+      }
+
+      stageEl.addEventListener('touchstart', (e) => {
+        if (e.target.closest('#zoomControls')) return;
+        if (e.touches.length === 2) {
+          pinchActive = true;
+          touchPanActive = false;
+          pinchStartDist = touchDistance(e.touches[0], e.touches[1]) || 1;
+          pinchStartScale = zoomScale;
+        } else if (e.touches.length === 1) {
+          const t = e.touches[0];
+          const now = Date.now();
+          if (now - lastTapTime < 300 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 40) {
+            e.preventDefault();
+            if (zoomScale > 1.2) resetZoom();
+            else zoomAtClientPoint(2.6, t.clientX, t.clientY);
+            lastTapTime = 0;
+            return;
+          }
+          lastTapTime = now;
+          lastTapX = t.clientX;
+          lastTapY = t.clientY;
+
+          touchStartX = t.clientX;
+          touchStartY = t.clientY;
+          touchOrigPanX = panX;
+          touchOrigPanY = panY;
+          touchPanActive = (zoomScale > 1.01);
+        }
+      }, { passive: false });
+
+      stageEl.addEventListener('touchmove', (e) => {
+        if (e.target.closest('#zoomControls')) return;
+        if (pinchActive && e.touches.length === 2) {
+          e.preventDefault();
+          const dist = touchDistance(e.touches[0], e.touches[1]);
+          const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          const targetScale = pinchStartScale * (dist / pinchStartDist);
+          zoomAtClientPoint(targetScale, midX, midY);
+        } else if (touchPanActive && e.touches.length === 1) {
+          e.preventDefault();
+          panX = touchOrigPanX + (e.touches[0].clientX - touchStartX);
+          panY = touchOrigPanY + (e.touches[0].clientY - touchStartY);
+          applyTransform();
+        }
+      }, { passive: false });
+
       stageEl.addEventListener('touchend', (e) => {
-        if (e.changedTouches && e.changedTouches.length) {
+        if (e.target.closest('#zoomControls')) return;
+        if (pinchActive) {
+          if (e.touches.length < 2) pinchActive = false;
+          return;
+        }
+        if (touchPanActive) {
+          touchPanActive = false;
+          return;
+        }
+        // Faqat zoom 100% bo'lganda yon tomonga surib sahifa almashtirish
+        if (zoomScale <= 1.01 && e.changedTouches && e.changedTouches.length) {
           const dx = e.changedTouches[0].clientX - touchStartX;
-          if (Math.abs(dx) > 48) {
+          const dy = e.changedTouches[0].clientY - touchStartY;
+          if (Math.abs(dx) > 52 && Math.abs(dx) > Math.abs(dy) * 1.2) {
             if (dx < 0) goPage(curIdx + 1);
             else goPage(curIdx - 1);
           }
@@ -1752,6 +1958,9 @@ WEB_TEMPLATE = """<!doctype html>
       document.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowRight') goPage(curIdx + 1);
         if (e.key === 'ArrowLeft') goPage(curIdx - 1);
+        if (e.key === '+' || e.key === '=') zoomStep(0.5);
+        if (e.key === '-') zoomStep(-0.5);
+        if (e.key === '0') resetZoom();
       });
 
       goPage(curIdx);
