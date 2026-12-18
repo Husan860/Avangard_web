@@ -1744,6 +1744,67 @@ WEB_TEMPLATE = """<!doctype html>
     .slide-stage.dragging {
       cursor: grabbing;
     }
+    .slide-stage.is-fullscreen {
+      position: fixed !important;
+      inset: 0 !important;
+      width: 100vw !important;
+      height: 100vh !important;
+      height: 100dvh !important;
+      max-height: none !important;
+      z-index: 9999 !important;
+      border-radius: 0 !important;
+      border: none !important;
+      margin: 0 !important;
+      background: #020617 !important;
+    }
+    .slide-stage.is-fullscreen .viewer-canvas {
+      max-height: 100dvh !important;
+      max-width: 100vw !important;
+      width: 100% !important;
+      height: 100% !important;
+    }
+    body.fs-locked {
+      overflow: hidden !important;
+      overscroll-behavior: none !important;
+    }
+    .fs-topbar {
+      position: absolute;
+      top: 12px; left: 12px; right: 12px;
+      z-index: 20;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      pointer-events: none;
+    }
+    .slide-stage.is-fullscreen .fs-topbar,
+    .slide-stage:fullscreen .fs-topbar {
+      display: flex;
+    }
+    .fs-badge {
+      background: rgba(15, 23, 42, 0.82);
+      border: 1px solid #334155;
+      color: #f8fafc;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 6px 12px;
+      border-radius: 10px;
+      backdrop-filter: blur(4px);
+      pointer-events: auto;
+    }
+    .fs-close-btn {
+      background: rgba(220, 38, 38, 0.92);
+      border: 1px solid #ef4444;
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+      padding: 7px 14px;
+      border-radius: 10px;
+      cursor: pointer;
+      pointer-events: auto;
+    }
+    .fs-close-btn:active {
+      background: #b91c1c;
+    }
     .viewer-canvas {
       width: 100%; max-height: 78vh; object-fit: contain; display: block;
       pointer-events: none;
@@ -1925,6 +1986,10 @@ WEB_TEMPLATE = """<!doctype html>
         {% endfor %}
       </div>
       <div class="slide-stage" id="slideStage">
+        <div class="fs-topbar" id="fsTopbar" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
+          <span class="fs-badge" id="fsPageBadge">{{ page_idx + 1 }} / {{ total }}</span>
+          <button type="button" class="fs-close-btn" onclick="toggleFullscreen(false)">✕ Yopish</button>
+        </div>
         <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
         <canvas id="slideCanvas" class="viewer-canvas"></canvas>
         <div class="zoom-controls" id="zoomControls" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
@@ -2165,6 +2230,8 @@ WEB_TEMPLATE = """<!doctype html>
         const loader = document.getElementById('loaderPill');
 
         document.getElementById('headTitle').textContent = DECK_TITLE + ' — Sahifa ' + (curIdx + 1) + ' / ' + SLIDES.length;
+        const fsBadge = document.getElementById('fsPageBadge');
+        if (fsBadge) fsBadge.textContent = (curIdx + 1) + ' / ' + SLIDES.length;
         document.getElementById('captionText').innerHTML = '<strong>' + (curIdx + 1) + ' / ' + SLIDES.length + '</strong> — ' + s.title;
         document.getElementById('prevBtn').disabled = (curIdx <= 0);
         document.getElementById('nextBtn').disabled = (curIdx >= SLIDES.length - 1);
@@ -2325,11 +2392,15 @@ WEB_TEMPLATE = """<!doctype html>
         return Math.hypot(dx, dy);
       }
 
+      let touchSwiping = false;
+
       stageEl.addEventListener('touchstart', (e) => {
-        if (e.target.closest('#zoomControls')) return;
+        if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
         if (e.touches.length === 2) {
+          e.preventDefault();
           pinchActive = true;
           touchPanActive = false;
+          touchSwiping = false;
           pinchStartDist = touchDistance(e.touches[0], e.touches[1]) || 1;
           pinchStartScale = zoomScale;
         } else if (e.touches.length === 1) {
@@ -2351,11 +2422,12 @@ WEB_TEMPLATE = """<!doctype html>
           touchOrigPanX = panX;
           touchOrigPanY = panY;
           touchPanActive = (zoomScale > 1.01);
+          touchSwiping = (zoomScale <= 1.01);
         }
       }, { passive: false });
 
       stageEl.addEventListener('touchmove', (e) => {
-        if (e.target.closest('#zoomControls')) return;
+        if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
         if (pinchActive && e.touches.length === 2) {
           e.preventDefault();
           const dist = touchDistance(e.touches[0], e.touches[1]);
@@ -2368,28 +2440,39 @@ WEB_TEMPLATE = """<!doctype html>
           panX = touchOrigPanX + (e.touches[0].clientX - touchStartX);
           panY = touchOrigPanY + (e.touches[0].clientY - touchStartY);
           applyTransform();
+        } else if (touchSwiping && e.touches.length === 1) {
+          const dx = e.touches[0].clientX - touchStartX;
+          const dy = e.touches[0].clientY - touchStartY;
+          if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy)) {
+            e.preventDefault();
+          }
         }
       }, { passive: false });
 
       stageEl.addEventListener('touchend', (e) => {
-        if (e.target.closest('#zoomControls')) return;
+        if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
         if (pinchActive) {
-          if (e.touches.length < 2) pinchActive = false;
+          if (e.touches.length < 2) {
+            pinchActive = false;
+            if (zoomScale <= 1.02) resetZoom();
+          }
           return;
         }
         if (touchPanActive) {
           touchPanActive = false;
           return;
         }
-        // Faqat zoom 100% bo'lganda yon tomonga surib sahifa almashtirish
-        if (zoomScale <= 1.01 && e.changedTouches && e.changedTouches.length) {
+        // Faqat zoom 100% bo'lganda 1 barmoq bilan o'ngga/chapga surib sahifa almashtirish
+        if (touchSwiping && zoomScale <= 1.01 && e.changedTouches && e.changedTouches.length) {
+          touchSwiping = false;
           const dx = e.changedTouches[0].clientX - touchStartX;
           const dy = e.changedTouches[0].clientY - touchStartY;
-          if (Math.abs(dx) > 52 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.15) {
             if (dx < 0) goPage(curIdx + 1);
             else goPage(curIdx - 1);
           }
         }
+        touchSwiping = false;
       }, { passive: true });
 
       document.addEventListener('keydown', (e) => {
@@ -2414,15 +2497,57 @@ WEB_TEMPLATE = """<!doctype html>
     }
   }
 
-  function toggleFullscreen() {
+  function toggleFullscreen(forceState) {
     const stage = document.querySelector('.slide-stage');
     if (!stage) return;
-    if (!document.fullscreenElement && stage.requestFullscreen) {
-      stage.requestFullscreen().catch(() => {});
-    } else if (document.fullscreenElement && document.exitFullscreen) {
-      document.exitFullscreen().catch(() => {});
+    const isCurrentlyFs = stage.classList.contains('is-fullscreen') || !!document.fullscreenElement;
+    const enterFs = (typeof forceState === 'boolean') ? forceState : !isCurrentlyFs;
+
+    if (enterFs) {
+      stage.classList.add('is-fullscreen');
+      document.body.classList.add('fs-locked');
+      if (typeof resetZoom === 'function') resetZoom();
+      const reqFs = stage.requestFullscreen || stage.webkitRequestFullscreen;
+      if (reqFs && !document.fullscreenElement) {
+        try {
+          const p = reqFs.call(stage);
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (e) {}
+      }
+    } else {
+      stage.classList.remove('is-fullscreen');
+      document.body.classList.remove('fs-locked');
+      if (typeof resetZoom === 'function') resetZoom();
+      if (document.fullscreenElement) {
+        const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+        if (exitFs) {
+          try {
+            const p = exitFs.call(document);
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (e) {}
+        }
+      }
     }
   }
+
+  document.addEventListener('fullscreenchange', () => {
+    const stage = document.querySelector('.slide-stage');
+    if (!stage) return;
+    if (!document.fullscreenElement && stage.classList.contains('is-fullscreen')) {
+      stage.classList.remove('is-fullscreen');
+      document.body.classList.remove('fs-locked');
+      if (typeof resetZoom === 'function') resetZoom();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const stage = document.querySelector('.slide-stage');
+      if (stage && stage.classList.contains('is-fullscreen')) {
+        toggleFullscreen(false);
+      }
+    }
+  });
 
   (function () {
     const tg = window.Telegram && window.Telegram.WebApp;
