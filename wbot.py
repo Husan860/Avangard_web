@@ -1684,15 +1684,15 @@ WEB_TEMPLATE = """<!doctype html>
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        // Pushti rangli, tiniq va pastroq shaffoflikdagi (blursiz) watermark
+        // Doimiy pushti to'r (40% shaffoflik, blursiz, har bir foydalanuvchining o'z ID raqami)
         ctx.shadowBlur = 0;
         ctx.shadowColor = 'transparent';
-        ctx.fillStyle = 'rgba(236, 72, 153, 0.19)';
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-        ctx.lineWidth = 1;
+        ctx.fillStyle = 'rgba(236, 72, 153, 0.40)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.lineWidth = Math.max(1.5, Math.round(fontSize / 18));
 
-        const stepX = Math.max(260, Math.round(canvas.width / 3.1));
-        const stepY = Math.max(185, Math.round(canvas.height / 4.2));
+        const stepX = Math.max(230, Math.round(canvas.width / 3.5));
+        const stepY = Math.max(165, Math.round(canvas.height / 4.6));
         const label = 'ID:' + USER_UID;
 
         let rowIdx = 0;
