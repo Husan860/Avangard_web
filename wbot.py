@@ -216,6 +216,7 @@ def default_state() -> dict:
         "updated_at": 0,
         "users": {},
         "promos": {},
+        "free_decks": [],
         "deck_views": {},
         "total_views": 0
     }
@@ -579,6 +580,9 @@ def merge_states(local_st: dict, remote_st: dict) -> dict:
             int((secondary.get("deck_views") or {}).get(vk, 0) or 0),
         )
     merged["deck_views"] = merged_views
+    p_free = [int(x) for x in (primary.get("free_decks") or [])]
+    s_free = [int(x) for x in (secondary.get("free_decks") or [])]
+    merged["free_decks"] = p_free if p_free else s_free
     return merged
 
 
@@ -965,6 +969,10 @@ def _cleanup_user_unlocked_msg_id(msg_id: int):
             changed = True
     if str(msg_id) in st.get("deck_views", {}):
         st["deck_views"].pop(str(msg_id), None)
+        changed = True
+    free_list = [int(x) for x in st.get("free_decks", [])]
+    if msg_id in free_list:
+        st["free_decks"] = [x for x in free_list if x != msg_id]
         changed = True
     if changed:
         save_state(st)
@@ -2705,7 +2713,7 @@ def web_deck(msg_id: int):
     tg_id = int(u["tg_id"])
     unlocked = [int(x) for x in u.get("unlocked_decks", [])]
     if tg_id != ADMIN_ID:
-        if is_red_dot_active() and int(u.get("quota", 2)) <= 2:
+        if is_red_dot_active() and not u.get("has_promo") and int(u.get("quota", 2)) <= 2:
             return render_template_string(
                 WEB_TEMPLATE,
                 mode="denied",
@@ -2851,10 +2859,10 @@ def _red_dot_label(active: bool = None) -> str:
 def admin_reply_kb() -> ReplyKeyboardMarkup:
     kb = ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row(KeyboardButton("📚 Darslar"), KeyboardButton("🎟 Promo yasash"))
+    kb.row(KeyboardButton("🎁 Bepul darslar"), KeyboardButton("🎫 Faol promokodlar"))
     kb.row(KeyboardButton("📊 Statistika"), KeyboardButton("🔥 Eng ko'p o'qilganlar"))
-    kb.row(KeyboardButton("👥 Faollar"), KeyboardButton("🎫 Faol promokodlar"))
-    kb.row(KeyboardButton("🔄 Reset statistika"), KeyboardButton(_red_dot_label()))
-    kb.row(KeyboardButton("🔍 ID tekshirish va bloklash"))
+    kb.row(KeyboardButton("👥 Faollar"), KeyboardButton("🔄 Reset statistika"))
+    kb.row(KeyboardButton(_red_dot_label()), KeyboardButton("🔍 ID tekshirish va bloklash"))
     return kb
 
 
@@ -2871,6 +2879,9 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
     tg_id = int(u["tg_id"])
     unlocked = {int(x) for x in u.get("unlocked_decks", [])}
     is_admin_u = (tg_id == ADMIN_ID)
+    st = load_state()
+    free_set = {int(x) for x in st.get("free_decks", [])}
+    red_on = bool(st.get("red_button_active", False))
 
     for idx, d in enumerate(decks):
         msg_id = int(d.get("msg_id", 0))
@@ -2887,9 +2898,10 @@ def lessons_inline_kb(u: dict) -> InlineKeyboardMarkup:
                 )
             )
         else:
+            lock_icon = "🎁" if (msg_id in free_set and not red_on) else "🔒"
             kb.add(
                 InlineKeyboardButton(
-                    f"🔒 {icon} {idx + 1}. {d['title']}{tag} ({cnt} bet)",
+                    f"{lock_icon} {icon} {idx + 1}. {d['title']}{tag} ({cnt} bet)",
                     callback_data=f"unlock_deck:{msg_id}"
                 )
             )
@@ -3249,15 +3261,67 @@ def admin_create_promo_start(message):
     )
 
 
-def create_promo_code(custom_code: str = "", bonus: int = 10, max_uses: int = 1) -> str:
+def _free_decks_select_kb(selected: list) -> InlineKeyboardMarkup:
+    decks = load_decks()
+    sel_set = {int(x) for x in selected}
+    kb = InlineKeyboardMarkup(row_width=1)
+    for idx, d in enumerate(decks, start=1):
+        mid = int(d.get("msg_id", 0))
+        mark = "🟢" if mid in sel_set else "⬜"
+        title = str(d.get("title", f"Dars {idx}"))[:42]
+        kb.add(InlineKeyboardButton(f"{mark} {idx}. {title}", callback_data=f"free_toggle:{mid}"))
+    kb.row(
+        InlineKeyboardButton(f"✅ Tugallash ({len(sel_set)} ta)", callback_data="free_done"),
+        InlineKeyboardButton("🗑 Tozalash (xohlagan 2 ta)", callback_data="free_clear"),
+    )
+    return kb
+
+
+def _promo_decks_select_kb(selected: list, limit: int) -> InlineKeyboardMarkup:
+    decks = load_decks()
+    sel_set = {int(x) for x in selected}
+    kb = InlineKeyboardMarkup(row_width=1)
+    for idx, d in enumerate(decks, start=1):
+        mid = int(d.get("msg_id", 0))
+        mark = "🟢" if mid in sel_set else "⬜"
+        title = str(d.get("title", f"Dars {idx}"))[:42]
+        kb.add(InlineKeyboardButton(f"{mark} {idx}. {title}", callback_data=f"promo_deck_toggle:{mid}"))
+    kb.add(InlineKeyboardButton(f"✅ Tugallash (tanlangan: {len(sel_set)}/{limit})", callback_data="promo_deck_done"))
+    kb.add(InlineKeyboardButton(f"⏭ O'tib ketish (xohlagan {limit} ta dars)", callback_data="promo_deck_skip"))
+    return kb
+
+
+@bot.message_handler(func=lambda m: is_admin(m) and m.text == "🎁 Bepul darslar")
+def admin_free_decks_start(message):
+    decks = load_decks()
+    if not decks:
+        bot.send_message(message.chat.id, "📚 Hozircha kanalda darslar mavjud emas.")
+        return
     st = load_state()
-    bonus_val = max(1, int(bonus))
+    active_ids = {int(d.get("msg_id", 0)) for d in decks}
+    current_free = [int(x) for x in st.get("free_decks", []) if int(x) in active_ids]
+    user_steps[ADMIN_ID] = {"step": "admin_select_free_decks", "selected": current_free}
+    bot.send_message(
+        message.chat.id,
+        "🎁 **Bepul darslarni tanlash (odatda 2 ta)**\n\n"
+        "Foydalanuvchilar uchun bepul ochiladigan darslarni belgilang.\n"
+        "Tanlangan darslar 🟢 yashil rangga o'tadi. Tugatgach **✅ Tugallash** tugmasini bosing:",
+        reply_markup=_free_decks_select_kb(current_free),
+        parse_mode="Markdown"
+    )
+
+
+def create_promo_code(custom_code: str = "", bonus: int = 10, max_uses: int = 1, specific_decks=None) -> str:
+    st = load_state()
+    spec = [int(x) for x in (specific_decks or [])]
+    bonus_val = len(spec) if spec else max(1, int(bonus))
     code = re.sub(r"[^A-Z0-9_\-]", "", (custom_code or "").upper().strip())
     if not code:
         code = f"DARS{bonus_val}-" + secrets.token_hex(2).upper()
     st["promos"][code] = {
         "code": code,
         "bonus_lessons": bonus_val,
+        "specific_decks": spec,
         "max_uses": max_uses,
         "used_by": [],
         "created_at": int(time.time())
@@ -3277,7 +3341,8 @@ def admin_active_promos(message):
         max_uses = int(p.get("max_uses", 1))
         if len(used_by) < max_uses:
             bonus = int(p.get("bonus_lessons", 10))
-            active.append((code, bonus, len(used_by), max_uses))
+            spec = p.get("specific_decks") or []
+            active.append((code, bonus, len(used_by), max_uses, len(spec)))
 
     if not active:
         bot.send_message(
@@ -3289,8 +3354,9 @@ def admin_active_promos(message):
         return
 
     lines = [f"🎫 **Faol promokodlar ({len(active)} ta):**\n"]
-    for idx, (code, bonus, used_cnt, max_uses) in enumerate(active, start=1):
-        lines.append(f"{idx}. `{code}` — **+{bonus} ta dars** (ishlatilgan: {used_cnt}/{max_uses})")
+    for idx, (code, bonus, used_cnt, max_uses, spec_cnt) in enumerate(active, start=1):
+        mode_txt = f"🎯 aniq {spec_cnt} ta dars" if spec_cnt > 0 else f"✨ xohlagan +{bonus} ta dars"
+        lines.append(f"{idx}. `{code}` — **{mode_txt}** (ishlatilgan: {used_cnt}/{max_uses})")
     bot.send_message(message.chat.id, "\n".join(lines), parse_mode="Markdown")
 
 
@@ -3602,19 +3668,42 @@ def on_private_text(message):
 
         user_steps.pop(uid_tg, None)
         bonus = int(promo.get("bonus_lessons", 10))
+        spec_decks = [int(x) for x in (promo.get("specific_decks") or [])]
         used_by.append(uid_tg)
         promo["used_by"] = used_by
-        u_db["quota"] = int(u_db.get("quota", 2)) + bonus
+        u_db["has_promo"] = True
         u_db["promo_fails"] = 0
-        save_state(st)
 
-        bot.send_message(
-            message.chat.id,
-            f"🎉 **Promo-kod faollashtirildi!**\n"
-            f"➕ Sizga **+{bonus} ta dars** ochish huquqi qo'shildi.\n"
-            f"🔓 Umumiy limitingiz: **{u_db['quota']} ta dars**.",
-            parse_mode="Markdown"
-        )
+        if spec_decks:
+            unlocked_now = [int(x) for x in u_db.get("unlocked_decks", [])]
+            added_titles = []
+            for mid in spec_decks:
+                if mid not in unlocked_now:
+                    unlocked_now.append(mid)
+                dk = get_deck_by_msg_id(mid)
+                if dk:
+                    added_titles.append(esc_md(dk.get("title", f"Dars #{mid}")))
+            u_db["unlocked_decks"] = unlocked_now
+            u_db["quota"] = max(int(u_db.get("quota", 2)), len(unlocked_now))
+            save_state(st)
+            titles_txt = "\n".join(f"• {t}" for t in added_titles) if added_titles else f"{len(spec_decks)} ta dars"
+            bot.send_message(
+                message.chat.id,
+                f"🎉 **Promo-kod faollashtirildi!**\n\n"
+                f"🔓 Siz uchun quyidagi **{len(spec_decks)} ta dars** ochildi:\n{titles_txt}",
+                parse_mode="Markdown"
+            )
+        else:
+            u_db["quota"] = int(u_db.get("quota", 2)) + bonus
+            u_db["general_quota"] = int(u_db.get("general_quota", 0)) + bonus
+            save_state(st)
+            bot.send_message(
+                message.chat.id,
+                f"🎉 **Promo-kod faollashtirildi!**\n"
+                f"➕ Sizga **xohlagan +{bonus} ta dars** ochish huquqi qo'shildi.\n"
+                f"🔓 Umumiy limitingiz: **{u_db['quota']} ta dars**.",
+                parse_mode="Markdown"
+            )
         send_lessons_menu(message.chat.id, u_db)
         return
 
@@ -3631,27 +3720,41 @@ def on_private_text(message):
                 )
                 return
             bonus_val = int(m.group(0))
-            user_steps[ADMIN_ID] = {"step": "admin_promo_custom", "bonus": bonus_val}
-            kb = InlineKeyboardMarkup(row_width=1)
-            kb.add(InlineKeyboardButton(f"⚡ Avtomatik kod yaratish (+{bonus_val} dars)", callback_data=f"gen_auto_promo:{bonus_val}"))
-            bot.send_message(
-                message.chat.id,
-                f"🎟 **Promo-kod uchun +{bonus_val} ta dars tanlandi.**\n\n"
-                f"Endi o'zingiz xohlagan kod nomini yozing (masalan: `FIZIKA{bonus_val}`) yoki avtomatik yarating:",
-                reply_markup=kb,
-                parse_mode="Markdown"
-            )
+            decks = load_decks()
+            if decks:
+                user_steps[ADMIN_ID] = {"step": "admin_promo_select_decks", "bonus": bonus_val, "selected": []}
+                bot.send_message(
+                    message.chat.id,
+                    f"🎟 **Promo-kod uchun {bonus_val} ta dars tanlandi.**\n\n"
+                    f"Aynan qaysi darslar ochilishini pastdan belgilang (🟢 yashil bo'ladi) va **✅ Tugallash** ni bosing,\n"
+                    f"yoki **⏭ O'tib ketish** tugmasi orqali xohlagan {bonus_val} ta darsga ruxsat bering:",
+                    reply_markup=_promo_decks_select_kb([], bonus_val),
+                    parse_mode="Markdown"
+                )
+            else:
+                user_steps[ADMIN_ID] = {"step": "admin_promo_custom", "bonus": bonus_val, "selected": []}
+                kb = InlineKeyboardMarkup(row_width=1)
+                kb.add(InlineKeyboardButton(f"⚡ Avtomatik kod yaratish (+{bonus_val} dars)", callback_data=f"gen_auto_promo:{bonus_val}"))
+                bot.send_message(
+                    message.chat.id,
+                    f"🎟 **Promo-kod uchun +{bonus_val} ta dars tanlandi.**\n\n"
+                    f"Endi o'zingiz xohlagan kod nomini yozing (masalan: `FIZIKA{bonus_val}`) yoki avtomatik yarating:",
+                    reply_markup=kb,
+                    parse_mode="Markdown"
+                )
             return
 
         if step == "admin_promo_custom":
             bonus_val = int(state_info.get("bonus", 10))
+            spec_decks = list(state_info.get("selected") or [])
             user_steps.pop(ADMIN_ID, None)
-            code = create_promo_code(txt, bonus=bonus_val, max_uses=1)
+            code = create_promo_code(txt, bonus=bonus_val, max_uses=1, specific_decks=spec_decks)
+            mode_info = f"🎯 Aniq belgilangan **{len(spec_decks)} ta dars**" if spec_decks else f"✨ Xohlagan **+{bonus_val} ta dars**"
             bot.send_message(
                 message.chat.id,
                 f"✅ **Yangi promo-kod tayyor!**\n\n"
                 f"🎟 Kod: `{code}`\n"
-                f"📚 Imkoniyati: **+{bonus_val} ta dars** (1 kishilik)\n\n"
+                f"📚 Imkoniyati: {mode_info} (1 kishilik)\n\n"
                 f"Foydalanuvchiga shu kodni yuboring.",
                 parse_mode="Markdown"
             )
@@ -3799,7 +3902,7 @@ def on_callback(call):
         unlocked = [int(x) for x in u_db.get("unlocked_decks", []) if int(x) in active_ids]
         quota = int(u_db.get("quota", 2))
 
-        if tg_id != ADMIN_ID and bool(st.get("red_button_active", False)) and quota <= 2:
+        if tg_id != ADMIN_ID and bool(st.get("red_button_active", False)) and not u_db.get("has_promo") and quota <= 2:
             bot.answer_callback_query(call.id, "🔴 Qizil tugma yoqilgan! Promo-kod kiriting.", show_alert=True)
             kb = InlineKeyboardMarkup(row_width=1)
             kb.add(InlineKeyboardButton("🎟 Promo kod kiritish", callback_data="enter_promo"))
@@ -3813,23 +3916,46 @@ def on_callback(call):
             )
             return
 
+        free_decks = [int(x) for x in st.get("free_decks", []) if int(x) in active_ids]
         if msg_id not in unlocked and tg_id != ADMIN_ID:
-            if len(unlocked) >= quota:
-                bot.answer_callback_query(call.id, "Bepul limit tugadi!", show_alert=True)
-                kb = InlineKeyboardMarkup(row_width=1)
-                kb.add(InlineKeyboardButton("🎟 Promo kod kiritish", callback_data="enter_promo"))
-                bot.send_message(
-                    call.message.chat.id,
-                    f"🔒 **Sizning dars ochish limitingiz tugadi!**\n\n"
-                    f"Davom etish uchun **admindan promo-kod sotib oling**.\n"
-                    f"🆔 Sizning ID: `{u_db['uid']}`",
-                    reply_markup=kb,
-                    parse_mode="Markdown"
-                )
-                return
-
-            unlocked.append(msg_id)
-            u_db["unlocked_decks"] = unlocked
+            if free_decks:
+                if msg_id in free_decks:
+                    unlocked.append(msg_id)
+                    u_db["unlocked_decks"] = unlocked
+                else:
+                    gen_q = int(u_db.get("general_quota", max(0, quota - 2)))
+                    if gen_q <= 0:
+                        bot.answer_callback_query(call.id, "🔒 Bu dars bepul darslar ro'yxatida emas!", show_alert=True)
+                        kb = InlineKeyboardMarkup(row_width=1)
+                        kb.add(InlineKeyboardButton("🎟 Promo kod kiritish", callback_data="enter_promo"))
+                        bot.send_message(
+                            call.message.chat.id,
+                            f"🔒 **Bu dars bepul darslar ro'yxatida emas!**\n\n"
+                            f"🎁 Belgilangan bepul darslarni ochishingiz yoki **promo-kod** kiritib qolgan darslarni ochishingiz mumkin.\n"
+                            f"🆔 Sizning ID: `{u_db['uid']}`",
+                            reply_markup=kb,
+                            parse_mode="Markdown"
+                        )
+                        return
+                    u_db["general_quota"] = gen_q - 1
+                    unlocked.append(msg_id)
+                    u_db["unlocked_decks"] = unlocked
+            else:
+                if len(unlocked) >= quota:
+                    bot.answer_callback_query(call.id, "Bepul limit tugadi!", show_alert=True)
+                    kb = InlineKeyboardMarkup(row_width=1)
+                    kb.add(InlineKeyboardButton("🎟 Promo kod kiritish", callback_data="enter_promo"))
+                    bot.send_message(
+                        call.message.chat.id,
+                        f"🔒 **Sizning dars ochish limitingiz tugadi!**\n\n"
+                        f"Davom etish uchun **admindan promo-kod sotib oling**.\n"
+                        f"🆔 Sizning ID: `{u_db['uid']}`",
+                        reply_markup=kb,
+                        parse_mode="Markdown"
+                    )
+                    return
+                unlocked.append(msg_id)
+                u_db["unlocked_decks"] = unlocked
 
         u_db["views"] = int(u_db.get("views", 0)) + 1
         u_db["last_active"] = int(time.time())
@@ -3869,19 +3995,181 @@ def on_callback(call):
         return
 
     if tg_id == ADMIN_ID:
+        if data.startswith("free_toggle:"):
+            try:
+                mid = int(data.split(":", 1)[1])
+            except ValueError:
+                bot.answer_callback_query(call.id)
+                return
+            st_info = user_steps.get(ADMIN_ID)
+            if not st_info or st_info.get("step") != "admin_select_free_decks":
+                st_cur = load_state()
+                st_info = {"step": "admin_select_free_decks", "selected": [int(x) for x in st_cur.get("free_decks", [])]}
+                user_steps[ADMIN_ID] = st_info
+            sel = [int(x) for x in st_info.get("selected", [])]
+            if mid in sel:
+                sel.remove(mid)
+            else:
+                sel.append(mid)
+            st_info["selected"] = sel
+            bot.answer_callback_query(call.id, f"Tanlangan: {len(sel)} ta")
+            try:
+                bot.edit_message_reply_markup(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    reply_markup=_free_decks_select_kb(sel)
+                )
+            except Exception:
+                pass
+            return
+
+        if data == "free_clear":
+            st = load_state()
+            st["free_decks"] = []
+            save_state(st)
+            user_steps.pop(ADMIN_ID, None)
+            bot.answer_callback_query(call.id, "✅ Tozalandi!")
+            bot.edit_message_text(
+                "🎁 **Bepul darslar ro'yxati tozalandi.**\n"
+                "Endi foydalanuvchilar xohlagan 2 ta darsini bepul ocha oladi.",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="Markdown"
+            )
+            return
+
+        if data == "free_done":
+            st_info = user_steps.get(ADMIN_ID) or {}
+            sel = [int(x) for x in st_info.get("selected", [])]
+            st = load_state()
+            st["free_decks"] = sel
+            save_state(st)
+            user_steps.pop(ADMIN_ID, None)
+            bot.answer_callback_query(call.id, "✅ Saqlandi!")
+            if sel:
+                names = []
+                for mid in sel:
+                    dk = get_deck_by_msg_id(mid)
+                    if dk:
+                        names.append(f"• {esc_md(dk.get('title', f'Dars #{mid}'))}")
+                body = "\n".join(names)
+                bot.edit_message_text(
+                    f"✅ **Bepul darslar saqlandi ({len(sel)} ta)!**\n\n"
+                    f"Endi foydalanuvchilar aynan quyidagi darslarni bepul ocha oladi:\n{body}",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    parse_mode="Markdown"
+                )
+            else:
+                bot.edit_message_text(
+                    "✅ **Bepul darslar belgilanmadi.**\n"
+                    "Foydalanuvchilar xohlagan 2 ta darsini bepul ocha oladi.",
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    parse_mode="Markdown"
+                )
+            return
+
         if data.startswith("promo_cnt:"):
             try:
                 bonus_val = max(1, int(data.split(":", 1)[1]))
             except ValueError:
                 bonus_val = 10
-            user_steps[ADMIN_ID] = {"step": "admin_promo_custom", "bonus": bonus_val}
-            bot.answer_callback_query(call.id, f"+{bonus_val} dars tanlandi")
+            bot.answer_callback_query(call.id, f"{bonus_val} ta dars tanlandi")
+            decks = load_decks()
+            if decks:
+                user_steps[ADMIN_ID] = {"step": "admin_promo_select_decks", "bonus": bonus_val, "selected": []}
+                bot.send_message(
+                    call.message.chat.id,
+                    f"🎟 **Promo-kod uchun {bonus_val} ta dars tanlandi.**\n\n"
+                    f"Aynan qaysi darslar ochilishini pastdan belgilang (🟢 yashil bo'ladi) va **✅ Tugallash** ni bosing,\n"
+                    f"yoki **⏭ O'tib ketish** tugmasi orqali xohlagan {bonus_val} ta darsga ruxsat bering:",
+                    reply_markup=_promo_decks_select_kb([], bonus_val),
+                    parse_mode="Markdown"
+                )
+            else:
+                user_steps[ADMIN_ID] = {"step": "admin_promo_custom", "bonus": bonus_val, "selected": []}
+                kb = InlineKeyboardMarkup(row_width=1)
+                kb.add(InlineKeyboardButton(f"⚡ Avtomatik kod yaratish (+{bonus_val} dars)", callback_data=f"gen_auto_promo:{bonus_val}"))
+                bot.send_message(
+                    call.message.chat.id,
+                    f"🎟 **Promo-kod uchun +{bonus_val} ta dars tanlandi.**\n\n"
+                    f"O'zingiz xohlagan kod nomini yozing yoki avtomatik yarating:",
+                    reply_markup=kb,
+                    parse_mode="Markdown"
+                )
+            return
+
+        if data.startswith("promo_deck_toggle:"):
+            try:
+                mid = int(data.split(":", 1)[1])
+            except ValueError:
+                bot.answer_callback_query(call.id)
+                return
+            st_info = user_steps.get(ADMIN_ID)
+            if not st_info or st_info.get("step") != "admin_promo_select_decks":
+                bot.answer_callback_query(call.id, "⚠️ Avval 🎟 Promo yasash tugmasini bosing.", show_alert=True)
+                return
+            limit = int(st_info.get("bonus", 5))
+            sel = [int(x) for x in st_info.get("selected", [])]
+            if mid in sel:
+                sel.remove(mid)
+            else:
+                if len(sel) >= limit:
+                    bot.answer_callback_query(call.id, f"⚠️ Maksimal {limit} ta dars tanlash mumkin!", show_alert=True)
+                    return
+                sel.append(mid)
+            st_info["selected"] = sel
+            bot.answer_callback_query(call.id, f"Tanlangan: {len(sel)}/{limit}")
+            try:
+                bot.edit_message_reply_markup(
+                    chat_id=call.message.chat.id,
+                    message_id=call.message.message_id,
+                    reply_markup=_promo_decks_select_kb(sel, limit)
+                )
+            except Exception:
+                pass
+            return
+
+        if data == "promo_deck_done":
+            st_info = user_steps.get(ADMIN_ID)
+            if not st_info or st_info.get("step") != "admin_promo_select_decks":
+                bot.answer_callback_query(call.id, "⚠️ Sessiya tugagan.", show_alert=True)
+                return
+            sel = [int(x) for x in st_info.get("selected", [])]
+            if not sel:
+                bot.answer_callback_query(call.id, "⚠️ Kamida 1 ta dars tanlang yoki O'tib ketish ni bosing!", show_alert=True)
+                return
+            bonus_val = len(sel)
+            user_steps[ADMIN_ID] = {"step": "admin_promo_custom", "bonus": bonus_val, "selected": sel}
+            bot.answer_callback_query(call.id, f"✅ {bonus_val} ta dars belgilandi!")
             kb = InlineKeyboardMarkup(row_width=1)
-            kb.add(InlineKeyboardButton(f"⚡ Avtomatik kod yaratish (+{bonus_val} dars)", callback_data=f"gen_auto_promo:{bonus_val}"))
-            bot.send_message(
-                call.message.chat.id,
-                f"🎟 **Promo-kod uchun +{bonus_val} ta dars tanlandi.**\n\n"
-                f"O'zingiz xohlagan kod nomini yozing yoki avtomatik yarating:",
+            kb.add(InlineKeyboardButton(f"⚡ Avtomatik kod yaratish (aniq {bonus_val} ta dars)", callback_data=f"gen_auto_promo:{bonus_val}"))
+            bot.edit_message_text(
+                f"🎯 **Aniq {bonus_val} ta dars tanlandi!**\n\n"
+                f"Endi o'zingiz xohlagan promo-kod nomini yozing yoki avtomatik yarating:",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=kb,
+                parse_mode="Markdown"
+            )
+            return
+
+        if data == "promo_deck_skip":
+            st_info = user_steps.get(ADMIN_ID)
+            if not st_info or st_info.get("step") != "admin_promo_select_decks":
+                bot.answer_callback_query(call.id, "⚠️ Sessiya tugagan.", show_alert=True)
+                return
+            bonus_val = int(st_info.get("bonus", 10))
+            user_steps[ADMIN_ID] = {"step": "admin_promo_custom", "bonus": bonus_val, "selected": []}
+            bot.answer_callback_query(call.id, f"⏭ Xohlagan {bonus_val} ta dars rejimi")
+            kb = InlineKeyboardMarkup(row_width=1)
+            kb.add(InlineKeyboardButton(f"⚡ Avtomatik kod yaratish (xohlagan +{bonus_val} dars)", callback_data=f"gen_auto_promo:{bonus_val}"))
+            bot.edit_message_text(
+                f"✨ **Xohlagan +{bonus_val} ta dars rejimi tanlandi!**\n\n"
+                f"Endi o'zingiz xohlagan promo-kod nomini yozing yoki avtomatik yarating:",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
                 reply_markup=kb,
                 parse_mode="Markdown"
             )
@@ -3894,14 +4182,16 @@ def on_callback(call):
                     bonus_val = max(1, int(data.split(":", 1)[1]))
                 except ValueError:
                     bonus_val = 10
-            user_steps.pop(ADMIN_ID, None)
-            code = create_promo_code("", bonus=bonus_val, max_uses=1)
+            st_info = user_steps.pop(ADMIN_ID, None) or {}
+            spec_decks = list(st_info.get("selected") or [])
+            code = create_promo_code("", bonus=bonus_val, max_uses=1, specific_decks=spec_decks)
+            mode_info = f"🎯 Aniq belgilangan **{len(spec_decks)} ta dars**" if spec_decks else f"✨ Xohlagan **+{bonus_val} ta dars**"
             bot.answer_callback_query(call.id, "✅ Kod yaratildi!")
             bot.send_message(
                 call.message.chat.id,
                 f"✅ **Avtomatik promo-kod yaratildi!**\n\n"
                 f"🎟 Kod: `{code}`\n"
-                f"📚 Imkoniyati: **+{bonus_val} ta dars** (1 kishilik)",
+                f"📚 Imkoniyati: {mode_info} (1 kishilik)",
                 parse_mode="Markdown"
             )
             return
