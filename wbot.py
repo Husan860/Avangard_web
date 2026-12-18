@@ -216,6 +216,7 @@ def default_state() -> dict:
         "updated_at": 0,
         "users": {},
         "promos": {},
+        "pending_requests": {},
         "free_decks": [],
         "deck_views": {},
         "total_views": 0
@@ -571,6 +572,21 @@ def merge_states(local_st: dict, remote_st: dict) -> dict:
             p["used_by"] = used_union
             merged_promos[code] = p
     merged["promos"] = merged_promos
+
+    merged_pending = {}
+    all_req_codes = set((secondary.get("pending_requests") or {}).keys()) | set((primary.get("pending_requests") or {}).keys())
+    for rc in all_req_codes:
+        r_p = (primary.get("pending_requests") or {}).get(rc)
+        r_s = (secondary.get("pending_requests") or {}).get(rc)
+        if r_p and not r_s:
+            merged_pending[rc] = dict(r_p)
+        elif r_s and not r_p:
+            merged_pending[rc] = dict(r_s)
+        else:
+            r = dict(r_p)
+            r["approved"] = bool(r_p.get("approved")) or bool(r_s.get("approved"))
+            merged_pending[rc] = r
+    merged["pending_requests"] = merged_pending
 
     merged_views = {}
     all_vkeys = set((secondary.get("deck_views") or {}).keys()) | set((primary.get("deck_views") or {}).keys())
@@ -2858,7 +2874,7 @@ def _red_dot_label(active: bool = None) -> str:
 
 def admin_reply_kb() -> ReplyKeyboardMarkup:
     kb = ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.row(KeyboardButton("📚 Darslar"), KeyboardButton("🎟 Promo yasash"))
+    kb.row(KeyboardButton("📚 Darslar"), KeyboardButton("🎟 Promo kod to'g'rilash"))
     kb.row(KeyboardButton("🎁 Bepul darslar"), KeyboardButton("🎫 Faol promokodlar"))
     kb.row(KeyboardButton("📊 Statistika"), KeyboardButton("🔥 Eng ko'p o'qilganlar"))
     kb.row(KeyboardButton("👥 Faollar"), KeyboardButton("🔄 Reset statistika"))
@@ -2964,7 +2980,8 @@ def send_oferta_prompt(chat_id: int, u: dict):
         f"Botdan foydalanishdan oldin quyidagi qoidalar bilan tanishib chiqing:\n\n"
         f"1️⃣ **Kunlik sahifa limiti:** Har bir foydalanuvchi 24 soat ichida ko'pi bilan **{DAILY_IMG_LIMIT} ta sahifa** yuklay oladi.\n"
         f"2️⃣ **Tezkor ishlash va kesh:** O'qilgan sahifalar telefoningiz xotirasiga avtomatik saqlanadi — keyingi safar internet sarflamasdan **juda tez** ochiladi va kunlik limitdan olmaydi. Dars ichidagi *«📥 Telefon keshiga saqlash»* tugmasi ham tezlikni oshiradi.\n"
-        f"3️⃣ **Shaxsiy ID Watermark va mualliflik himoyasi:** Har bir sahifa ustiga sizning shaxsiy raqamingiz (`ID:{u['uid']}`) tushirilgan. Sahifalarni rasmga (skrinshot) olib tarqatish yoki boshqalarga yuborish aniqlansa, akkauntingiz **umrbod bloklanadi**.\n\n"
+        f"3️⃣ **Shaxsiy ID Watermark va mualliflik himoyasi:** Har bir sahifa ustiga sizning shaxsiy raqamingiz (`ID:{u['uid']}`) tushirilgan. Sahifalarni rasmga (skrinshot) olib tarqatish yoki boshqalarga yuborish aniqlansa, akkauntingiz **umrbod bloklanadi**.\n"
+        f"4️⃣ **Promo-kod orqali darslarni ochish:** Qo'shimcha darslarni ochish uchun **🎟 Promo kod kiritish** bo'limidan kerakli darslarni tanlab, berilgan maxsus kodni adminga yuboring. To'lov tasdiqlangach, admin ushbu kodni faollashtirib beradi.\n\n"
         f"Davom etish uchun pastdagi tugmani bosing:"
     )
     bot.send_message(chat_id, text, reply_markup=kb, parse_mode="Markdown")
@@ -3093,6 +3110,109 @@ def btn_my_profile(message):
     )
 
 
+def _user_buy_decks_kb(selected: list, unlocked_set: set) -> InlineKeyboardMarkup:
+    decks = load_decks()
+    sel_set = {int(x) for x in selected}
+    kb = InlineKeyboardMarkup(row_width=1)
+    for idx, d in enumerate(decks, start=1):
+        mid = int(d.get("msg_id", 0))
+        if mid in unlocked_set:
+            mark = "✅"
+        elif mid in sel_set:
+            mark = "🟢"
+        else:
+            mark = "⬜"
+        title = str(d.get("title", f"Dars {idx}"))[:40]
+        kb.add(InlineKeyboardButton(f"{mark} {idx}. {title}", callback_data=f"user_req_toggle:{mid}"))
+    kb.add(InlineKeyboardButton(f"✅ Tanlashni tasdiqlash ({len(sel_set)} ta)", callback_data="user_req_confirm"))
+    kb.add(InlineKeyboardButton("🔑 Tayyor promo-kod kiritish", callback_data="enter_promo_direct"))
+    return kb
+
+
+def start_user_promo_selection(chat_id: int, u: dict):
+    tg_id = int(u["tg_id"])
+    decks = load_decks()
+    if not decks:
+        bot.send_message(chat_id, "📚 Hozircha kanalda darslar mavjud emas.")
+        return
+    unlocked_set = {int(x) for x in u.get("unlocked_decks", [])}
+    user_steps[tg_id] = {"step": "user_select_decks", "selected": []}
+    bot.send_message(
+        chat_id,
+        f"🎟 **Darslarni tanlang va promo-kod oling**\n\n"
+        f"Ochmoqchi bo'lgan darslaringizni pastdan belgilang (tanlangan darslar 🟢 yashil bo'ladi).\n"
+        f"Tugatgach **✅ Tanlashni tasdiqlash** tugmasini bosing — sizga maxsus raqam beriladi.\n"
+        f"ℹ️ *Promo-kodni admindan sotib oling.*\n"
+        f"*(Allaqachon ochilgan darslar ✅ bilan belgilangan)*",
+        reply_markup=_user_buy_decks_kb([], unlocked_set),
+        parse_mode="Markdown"
+    )
+
+
+def generate_request_code(st: dict) -> str:
+    pending = st.setdefault("pending_requests", {})
+    for _ in range(30):
+        code = str(secrets.randbelow(900000) + 100000)
+        if code not in pending:
+            return code
+    return secrets.token_hex(3).upper()
+
+
+def approve_pending_request(code: str) -> tuple[bool, str]:
+    clean_code = (code or "").strip().upper()
+    st = load_state()
+    pending = st.get("pending_requests", {})
+    req = pending.get(clean_code)
+    if not req:
+        return False, f"❌ `{esc_md(clean_code)}` raqamli so'rov topilmadi."
+    if req.get("approved"):
+        return False, f"⚠️ `{esc_md(clean_code)}` kodi allaqachon faollashtirilgan."
+
+    target_tg = int(req.get("tg_id", 0))
+    key = str(target_tg)
+    u_db = st.get("users", {}).get(key)
+    if not u_db:
+        return False, "❌ Foydalanuvchi bazada topilmadi."
+
+    deck_ids = [int(x) for x in req.get("deck_ids", [])]
+    unlocked_now = [int(x) for x in u_db.get("unlocked_decks", [])]
+    added_titles = []
+    for mid in deck_ids:
+        if mid not in unlocked_now:
+            unlocked_now.append(mid)
+        dk = get_deck_by_msg_id(mid)
+        if dk:
+            added_titles.append(esc_md(dk.get("title", f"Dars #{mid}")))
+
+    u_db["unlocked_decks"] = unlocked_now
+    u_db["has_promo"] = True
+    u_db["promo_fails"] = 0
+    u_db["quota"] = max(int(u_db.get("quota", 2)), len(unlocked_now))
+    req["approved"] = True
+    req["approved_at"] = int(time.time())
+    save_state(st)
+
+    titles_txt = "\n".join(f"• {t}" for t in added_titles) if added_titles else f"{len(deck_ids)} ta dars"
+    try:
+        bot.send_message(
+            target_tg,
+            f"🎉 **Tabriklaymiz! Promo-kodingiz (`{clean_code}`) faollashtirildi!**\n\n"
+            f"🔓 Siz tanlagan quyidagi **{len(deck_ids)} ta dars** ochildi:\n{titles_txt}",
+            parse_mode="Markdown"
+        )
+        send_lessons_menu(target_tg, u_db)
+    except Exception as e:
+        print(f"[Notify approved user error]: {e}")
+
+    return True, (
+        f"✅ **Kod muvaffaqiyatli faollashtirildi!**\n\n"
+        f"🔑 Kod: `{clean_code}`\n"
+        f"👤 Foydalanuvchi: **{esc_md(u_db.get('name', ''))}** (`ID:{u_db.get('uid', '')}`)\n"
+        f"📱 Telefon: `{u_db.get('phone') or 'yoq'}`\n"
+        f"🔓 Ochilgan darslar ({len(deck_ids)} ta):\n{titles_txt}"
+    )
+
+
 @bot.message_handler(func=lambda m: m.text == "🎟 Promo kod kiritish")
 def btn_enter_promo_text(message):
     u = ensure_registered(message)
@@ -3107,14 +3227,7 @@ def btn_enter_promo_text(message):
             parse_mode="Markdown"
         )
         return
-    user_steps[message.from_user.id] = {"step": "await_promo_code"}
-    rem_try = max(1, PROMO_MAX_ATTEMPTS - int(u.get("promo_fails", 0)))
-    bot.send_message(
-        message.chat.id,
-        f"🎟 **Promo kodni yuboring:**\n"
-        f"*(Qolgan urinishlar soni: {rem_try} ta)*",
-        parse_mode="Markdown"
-    )
+    start_user_promo_selection(message.chat.id, u)
 
 
 # ==================== ADMIN FEATURES ====================
@@ -3246,6 +3359,27 @@ def _promo_count_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton("20 ta", callback_data="promo_cnt:20"),
     )
     return kb
+
+
+@bot.message_handler(func=lambda m: is_admin(m) and m.text == "🎟 Promo kod to'g'rilash")
+def admin_approve_promo_start(message):
+    user_steps[ADMIN_ID] = {"step": "admin_approve_req_code"}
+    st = load_state()
+    pending = st.get("pending_requests", {})
+    unapproved = [(c, r) for c, r in pending.items() if not r.get("approved")]
+    extra = ""
+    if unapproved:
+        lines = ["\n\n📋 **Kutayotgan so'rovlar:**"]
+        for c, r in unapproved[-10:]:
+            lines.append(f"• `{c}` — {esc_md(r.get('name', ''))} (`ID:{r.get('uid', '')}`) — {len(r.get('deck_ids', []))} ta dars")
+        extra = "\n".join(lines)
+    bot.send_message(
+        message.chat.id,
+        "🎟 **Promo kod to'g'rilash (faollashtirish)**\n\n"
+        "Foydalanuvchi yuborgan **kodni (raqamni)** kiriting — to'lov tasdiqlangach uning tanlagan darslari darhol ochiladi:"
+        + extra,
+        parse_mode="Markdown"
+    )
 
 
 @bot.message_handler(func=lambda m: is_admin(m) and m.text == "🎟 Promo yasash")
@@ -3709,6 +3843,12 @@ def on_private_text(message):
 
     if is_admin(message) and state_info:
         step = state_info.get("step")
+        if step == "admin_approve_req_code":
+            user_steps.pop(ADMIN_ID, None)
+            ok, res_msg = approve_pending_request(txt)
+            bot.send_message(message.chat.id, res_msg, parse_mode="Markdown")
+            return
+
         if step == "admin_promo_count":
             m = re.search(r"\d+", txt)
             if not m or int(m.group(0)) <= 0:
@@ -3853,13 +3993,135 @@ def on_callback(call):
                 parse_mode="Markdown"
             )
             return
+        start_user_promo_selection(call.message.chat.id, u)
+        return
+
+    if data == "enter_promo_direct":
+        bot.answer_callback_query(call.id)
+        u = get_or_create_user(call.from_user)
+        if u.get("promo_locked") and tg_id != ADMIN_ID:
+            bot.send_message(
+                call.message.chat.id,
+                f"🔒 **Promo-kod kiritish bo'limingiz yopilgan!**\n"
+                f"Admin bilan bog'laning (ID: `{u['uid']}`).",
+                parse_mode="Markdown"
+            )
+            return
         user_steps[tg_id] = {"step": "await_promo_code"}
         rem_try = max(1, PROMO_MAX_ATTEMPTS - int(u.get("promo_fails", 0)))
         bot.send_message(
             call.message.chat.id,
-            f"🎟 **Promo kodni yozib yuboring:**\n*(Qolgan urinishlar: {rem_try} ta)*",
+            f"🎟 **Promo kodni yozib yuboring:**\n"
+            f"ℹ️ *Promo-kodni admindan sotib oling.*\n"
+            f"*(Qolgan urinishlar: {rem_try} ta)*",
             parse_mode="Markdown"
         )
+        return
+
+    if data.startswith("user_req_toggle:"):
+        try:
+            mid = int(data.split(":", 1)[1])
+        except ValueError:
+            bot.answer_callback_query(call.id)
+            return
+        u = get_or_create_user(call.from_user)
+        unlocked_set = {int(x) for x in u.get("unlocked_decks", [])}
+        if mid in unlocked_set:
+            bot.answer_callback_query(call.id, "✅ Bu dars sizda allaqachon ochiq!")
+            return
+        st_info = user_steps.get(tg_id)
+        if not st_info or st_info.get("step") != "user_select_decks":
+            st_info = {"step": "user_select_decks", "selected": []}
+            user_steps[tg_id] = st_info
+        sel = [int(x) for x in st_info.get("selected", [])]
+        if mid in sel:
+            sel.remove(mid)
+        else:
+            sel.append(mid)
+        st_info["selected"] = sel
+        bot.answer_callback_query(call.id, f"Tanlangan: {len(sel)} ta")
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=_user_buy_decks_kb(sel, unlocked_set)
+            )
+        except Exception:
+            pass
+        return
+
+    if data == "user_req_confirm":
+        u = get_or_create_user(call.from_user)
+        st_info = user_steps.get(tg_id) or {}
+        sel = [int(x) for x in st_info.get("selected", [])]
+        if not sel:
+            bot.answer_callback_query(call.id, "⚠️ Avval kamida 1 ta dars tanlang!", show_alert=True)
+            return
+
+        user_steps.pop(tg_id, None)
+        st = load_state()
+        req_code = generate_request_code(st)
+        deck_titles = []
+        for mid in sel:
+            dk = get_deck_by_msg_id(mid)
+            if dk:
+                deck_titles.append(str(dk.get("title", f"Dars #{mid}")))
+
+        st.setdefault("pending_requests", {})[req_code] = {
+            "code": req_code,
+            "tg_id": tg_id,
+            "uid": u.get("uid", 0),
+            "name": u.get("name", ""),
+            "phone": u.get("phone", ""),
+            "deck_ids": sel,
+            "deck_titles": deck_titles,
+            "created_at": int(time.time()),
+            "approved": False,
+        }
+        save_state(st)
+
+        titles_txt = "\n".join(f"• {esc_md(t)}" for t in deck_titles) if deck_titles else f"{len(sel)} ta dars"
+        bot.answer_callback_query(call.id, f"✅ Kod yaratildi: {req_code}")
+        try:
+            bot.edit_message_text(
+                f"🎟 **Sizning maxsus kodingiz: `{req_code}`**\n\n"
+                f"📚 **Tanlangan darslar ({len(sel)} ta):**\n{titles_txt}\n\n"
+                f"📌 **Adminga quyidagi raqamni (`{req_code}`) tashlab promo-kod sotib oling.**\n"
+                f"To'lov qilganingizdan so'ng admin quyidagi raqamni faollashtirib beradi va darslar avtomatik ochiladi!",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode="Markdown"
+            )
+        except Exception:
+            bot.send_message(
+                call.message.chat.id,
+                f"🎟 **Sizning maxsus kodingiz: `{req_code}`**\n\n"
+                f"📚 **Tanlangan darslar ({len(sel)} ta):**\n{titles_txt}\n\n"
+                f"📌 **Adminga quyidagi raqamni (`{req_code}`) tashlab promo-kod sotib oling.**\n"
+                f"To'lov qilganingizdan so'ng admin quyidagi raqamni faollashtirib beradi va darslar avtomatik ochiladi!",
+                parse_mode="Markdown"
+            )
+
+        if ADMIN_ID:
+            try:
+                adm_kb = InlineKeyboardMarkup(row_width=1)
+                adm_kb.add(InlineKeyboardButton(f"✅ Faollashtirish ({req_code})", callback_data=f"admin_approve_req:{req_code}"))
+                raw_uname = (u.get("username") or "").strip().lstrip("@")
+                uname_txt = f"@{esc_md(raw_uname)}" if raw_uname else "yo'q"
+                bot.send_message(
+                    ADMIN_ID,
+                    f"🔔 **Yangi dars sotib olish so'rovi!**\n\n"
+                    f"🔑 Maxsus kod: `{req_code}`\n"
+                    f"👤 Foydalanuvchi: **{esc_md(u.get('name', ''))}** (`ID:{u.get('uid', '')}`)\n"
+                    f"🔗 Username: {uname_txt}\n"
+                    f"📱 Telefon: `{u.get('phone') or 'Ulashilmagan'}`\n"
+                    f"📚 **Tanlangan darslar ({len(sel)} ta):**\n{titles_txt}\n\n"
+                    f"To'lov qilingach **🎟 Promo kod to'g'rilash** tugmasini bosib `{req_code}` kodini kiriting yoki pastdagi tugmani bosing:",
+                    reply_markup=adm_kb,
+                    parse_mode="Markdown"
+                )
+            except Exception as e:
+                print(f"[Admin notify request error]: {e}")
         return
 
     if data.startswith("unlock_deck:"):
@@ -3995,6 +4257,24 @@ def on_callback(call):
         return
 
     if tg_id == ADMIN_ID:
+        if data.startswith("admin_approve_req:"):
+            req_code = data.split(":", 1)[1].strip()
+            ok, res_msg = approve_pending_request(req_code)
+            bot.answer_callback_query(call.id, "✅ Faollashtirildi!" if ok else "⚠️ Xatolik", show_alert=not ok)
+            if ok:
+                try:
+                    bot.edit_message_text(
+                        res_msg,
+                        chat_id=call.message.chat.id,
+                        message_id=call.message.message_id,
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    bot.send_message(call.message.chat.id, res_msg, parse_mode="Markdown")
+            else:
+                bot.send_message(call.message.chat.id, res_msg, parse_mode="Markdown")
+            return
+
         if data.startswith("free_toggle:"):
             try:
                 mid = int(data.split(":", 1)[1])
