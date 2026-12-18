@@ -45,8 +45,19 @@ except ImportError:
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
-BACKUP_CHANNEL_ID = int(os.getenv("BACKUP_CHANNEL_ID", "0"))
+def _env_int(*names: str, default: int = 0) -> int:
+    for n in names:
+        val = (os.getenv(n) or "").strip()
+        if val:
+            try:
+                return int(val)
+            except ValueError:
+                pass
+    return default
+
+
+CHANNEL_ID1 = _env_int("CHANNEL_ID1", "CHANNEL_ID_1", "CHANNEL_ID", default=0)  # 1-kanal: Darslar kanali
+CHANNEL_ID2 = _env_int("CHANNEL_ID2", "CHANNEL_ID_2", "BACKUP_CHANNEL_ID", default=0)  # 2-kanal: JSON backup va obunachilar
 BACKUP_SYNC_LOCK = threading.Lock()
 WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "5000")))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
@@ -206,13 +217,13 @@ def load_state() -> dict:
 
 def backup_file_to_channel(file_path: str, caption_tag: str):
     """bot_state.json yoki decks_meta.json ni 2-kanalga doimiy saqlab qo'yadi."""
-    if not BACKUP_CHANNEL_ID or not os.path.exists(file_path):
+    if not CHANNEL_ID12 or not os.path.exists(file_path):
         return
     with BACKUP_SYNC_LOCK:
         try:
             with open(file_path, "rb") as f:
                 bot.send_document(
-                    BACKUP_CHANNEL_ID,
+                    CHANNEL_ID12,
                     f,
                     caption=f"{caption_tag} | {time.strftime('%Y-%m-%d %H:%M:%S')}"
                 )
@@ -336,16 +347,16 @@ def make_deck_link(tg_id: int, msg_id: int, page: int = 0) -> str:
 # ==================== 2-KANALDAGI NOFAOL OBUNACHILARNI 1 OYDA AVTOMATIK O'CHIRISH ====================
 
 def kick_user_from_second_channel(tg_id: int) -> bool:
-    """Foydalanuvchi 2-kanalda (BACKUP_CHANNEL_ID) obunachi bo'lsa, uni kanaldan chiqarib yuboradi."""
-    if not BACKUP_CHANNEL_ID or not tg_id or tg_id == ADMIN_ID:
+    """Foydalanuvchi 2-kanalda (CHANNEL_ID12) obunachi bo'lsa, uni kanaldan chiqarib yuboradi."""
+    if not CHANNEL_ID12 or not tg_id or tg_id == ADMIN_ID:
         return False
     try:
-        member = bot.get_chat_member(BACKUP_CHANNEL_ID, int(tg_id))
+        member = bot.get_chat_member(CHANNEL_ID12, int(tg_id))
         status = getattr(member, "status", "")
         if status in ("member", "restricted"):
-            bot.ban_chat_member(BACKUP_CHANNEL_ID, int(tg_id))
+            bot.ban_chat_member(CHANNEL_ID12, int(tg_id))
             # Qayta qo'shila olishi uchun unban qilib qo'yamiz (kick)
-            bot.unban_chat_member(BACKUP_CHANNEL_ID, int(tg_id), only_if_banned=True)
+            bot.unban_chat_member(CHANNEL_ID12, int(tg_id), only_if_banned=True)
             return True
     except Exception as e:
         err = str(e).lower()
@@ -357,7 +368,7 @@ def kick_user_from_second_channel(tg_id: int) -> bool:
 def cleanup_inactive_subscribers(notify_admin: bool = False) -> tuple[int, int]:
     """
     1 oy (INACTIVE_DAYS_LIMIT kun) dan beri faol bo'lmagan obunachilarni:
-    1) 2-kanaldan (BACKUP_CHANNEL_ID) chiqarib yuboradi;
+    1) 2-kanaldan (CHANNEL_ID12) chiqarib yuboradi;
     2) bot_state.json bazasidan o'chiradi (bloklanganlar va admin saqlanadi).
     Qaytaradi: (bazadan_ochirilganlar, 2_kanaldan_ochirilganlar)
     """
@@ -539,14 +550,14 @@ def remove_deck_by_msg_id(msg_id: int) -> str:
 
 def delete_deck_everywhere(msg_id: int) -> tuple[str, bool]:
     """
-    Darsni ham 1-kanaldan (CHANNEL_ID), ham JSON bazadan (decks_meta.json, bot_state.json)
+    Darsni ham 1-kanaldan (CHANNEL_ID1), ham JSON bazadan (decks_meta.json, bot_state.json)
     va server RAM keshidan butunlay o'chiradi.
     Qaytaradi: (removed_title, channel_deleted)
     """
     channel_deleted = False
-    if CHANNEL_ID and int(msg_id) > 0:
+    if CHANNEL_ID1 and int(msg_id) > 0:
         try:
-            bot.delete_message(chat_id=CHANNEL_ID, message_id=int(msg_id))
+            bot.delete_message(chat_id=CHANNEL_ID1, message_id=int(msg_id))
             channel_deleted = True
         except Exception as e:
             err = str(e).lower()
@@ -564,11 +575,11 @@ def check_channel_post_exists(msg_id: int):
     Kanaldagi xabar o'chirilgan-o'chirilmaganini ADMIN_ID ga hech qanday fayl/xabar
     yubormasdan tekshiradi.
     """
-    if not CHANNEL_ID or msg_id <= 0:
+    if not CHANNEL_ID1 or msg_id <= 0:
         return None
     try:
         bot.edit_message_reply_markup(
-            chat_id=CHANNEL_ID,
+            chat_id=CHANNEL_ID1,
             message_id=int(msg_id),
             reply_markup=None
         )
@@ -3365,7 +3376,7 @@ def handle_channel_material_bg(message):
 
 @bot.channel_post_handler(content_types=["photo", "document"])
 def on_channel_material(message):
-    if message.chat.id != CHANNEL_ID:
+    if message.chat.id != CHANNEL_ID1:
         return
     threading.Thread(target=handle_channel_material_bg, args=(message,), daemon=True).start()
 
@@ -3387,5 +3398,5 @@ if __name__ == "__main__":
 
     print(f"Web sahifa ishga tushdi: http://127.0.0.1:{WEB_PORT} (Public/LAN: {base_web_url()})")
     print(f"Oxirgi {MAX_RAM_IMAGES} sahifa serverga oldindan yuklanmoqda...")
-    print("Bot ishga tushdi (CHANNEL_ID sinxronlangan rejim)...")
+    print(f"Bot ishga tushdi (CHANNEL_ID1={CHANNEL_ID1}, CHANNEL_ID2={CHANNEL_ID2})...")
     bot.infinity_polling(allowed_updates=["message", "callback_query", "channel_post"])
