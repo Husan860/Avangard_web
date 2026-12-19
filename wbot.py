@@ -1746,7 +1746,7 @@ h1 { font-size: 17px; margin: 0 0 8px; line-height: 1.25; text-shadow: 0 1px 6px
   background: rgba(255, 255, 255, 0.15);
   border-color: rgba(255, 255, 255, 0.38);
 }
-.web-btn:active { transform: scale(0.96); }
+
 .web-btn.primary,
 .web-btn.success {
   border-color: rgba(255, 255, 255, 0.26);
@@ -2051,7 +2051,7 @@ body.fs-locked .card {
   background: rgba(255, 255, 255, 0.18);
   border-color: rgba(255, 255, 255, 0.48);
 }
-.nav-circle:active { transform: scale(0.92); }
+
 .nav-circle:disabled { opacity: 0.30; pointer-events: none; }
 
 .nav-mid {
@@ -2085,7 +2085,7 @@ body.fs-locked .card {
   transition: transform .12s, background .15s;
 }
 .nav-edge-btn:hover { background: rgba(255, 255, 255, 0.16); }
-.nav-edge-btn:active { transform: scale(0.95); }
+
 .nav-edge-btn:disabled { opacity: 0.35; pointer-events: none; }
 .alert-box {
   background: rgba(15, 34, 58, 0.65);
@@ -2111,51 +2111,31 @@ body.fs-locked .card {
   font-size: 12px;
 }
 
-/* ===== SUVLI OYNA (CHIZIQSIZ, CHAQLASHSIZ, YUMSHOQ O'TISH) ===== */
+/* ===== SUVLI OYNA (CHIZIQSIZ, CHAQLASHSIZ, SAHIFA QIMIRLAMASDAN) ===== */
 .slide-stage::after { display: none !important; content: none !important; }
-.slide-stage.liquid-wobble-next .viewer-canvas,
-.slide-stage.liquid-wobble-prev .viewer-canvas {
-  animation: softCanvasFade 0.18s ease-out;
-}
-@keyframes softCanvasFade {
-  0%   { opacity: 0.78; }
-  100% { opacity: 1; }
-}
-/* ===== HAQIQIY SHAFFOF SUV TO'LQINI (CANVAS REFRACTION + GPU) ===== */
-.water-wave-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 10;
-  opacity: 0;
-  will-change: opacity, transform;
-  transition: opacity 0.16s ease-out;
-}
-.water-wave-canvas.active {
-  opacity: 1;
-}
+.water-wave-canvas { display: none !important; }
+
+/* Faqat tegilgan joydan tarqaladigan yengil suv halqasi */
 .water-ripple {
   position: absolute;
-  width: 18px;
-  height: 18px;
-  margin-left: -9px;
-  margin-top: -9px;
+  width: 20px;
+  height: 20px;
+  margin-left: -10px;
+  margin-top: -10px;
   border-radius: 50%;
   pointer-events: none;
   z-index: 18;
-  border: 1.5px solid rgba(224, 242, 254, 0.52);
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.20) 0%, rgba(186, 230, 253, 0.08) 60%, transparent 80%);
-  transform: translate3d(0, 0, 0) scale(0.45);
-  opacity: 0.72;
+  border: 1.5px solid rgba(224, 242, 254, 0.58);
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.22) 0%, rgba(186, 230, 253, 0.10) 55%, transparent 80%);
+  transform: translate3d(0, 0, 0) scale(0.4);
+  opacity: 0.78;
   will-change: transform, opacity;
-  animation: waterRippleExpand 0.52s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
+  animation: waterRippleExpand 0.58s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
 }
 @keyframes waterRippleExpand {
-  0%   { transform: translate3d(0, 0, 0) scale(0.45); opacity: 0.72; }
-  65%  { opacity: 0.30; }
-  100% { transform: translate3d(0, 0, 0) scale(4.0); opacity: 0; }
+  0%   { transform: translate3d(0, 0, 0) scale(0.4); opacity: 0.78; }
+  65%  { opacity: 0.32; }
+  100% { transform: translate3d(0, 0, 0) scale(4.2); opacity: 0; }
 }
 .web-btn, .nav-btn, .num-btn {
   position: relative;
@@ -2176,11 +2156,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v19';
-const PAGE_CACHE = 'wbot-pages-v19';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v20';
+const PAGE_CACHE = 'wbot-pages-v20';
 const SHELL_ASSETS = [
-  '/static/ui_v19.css',
-  '/static/app_v19.js',
+  '/static/ui_v20.css',
+  '/static/app_v20.js',
   '/manifest.webmanifest'
 ];
 
@@ -2275,7 +2255,10 @@ WEB_APP_JS = r"""(function () {
     navigator.storage.persist().catch(() => {});
   }
 
-  // ===== SUVLI OYNA (WATER-GLASS RIPPLE & WOBBLE) =====
+  // ===== SUVLI OYNA (FAQAT TEGILGAN JOYDA YENGIL SUV TO'LQINI, SAHIFA QIMIRLAMAYDI) =====
+  let lastTouchX = null;
+  let lastTouchY = null;
+
   function spawnWaterRipple(clientX, clientY, container) {
     if (!container) return;
     const rect = container.getBoundingClientRect();
@@ -2288,118 +2271,30 @@ WEB_APP_JS = r"""(function () {
     container.appendChild(el);
     setTimeout(() => {
       if (el.parentNode) el.parentNode.removeChild(el);
-    }, 650);
+    }, 620);
   }
 
-  let wobbleTimer = null;
-  let lastNavWaveTs = 0;
-  let waveRafId = null;
-  let waveCanvasEl = null;
+  // Diagonal chaqnash butunlay o'chirildi
+  function runWaterWave() {}
 
-  function ensureWaveCanvas(stageEl) {
-    if (!stageEl) return null;
-    if (!waveCanvasEl) {
-      waveCanvasEl = document.createElement('canvas');
-      waveCanvasEl.className = 'water-wave-canvas';
-      stageEl.appendChild(waveCanvasEl);
-    }
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    const w = Math.max(1, stageEl.clientWidth);
-    const h = Math.max(1, stageEl.clientHeight);
-    const targetW = Math.round(w * dpr);
-    const targetH = Math.round(h * dpr);
-    if (waveCanvasEl.width !== targetW || waveCanvasEl.height !== targetH) {
-      waveCanvasEl.width = targetW;
-      waveCanvasEl.height = targetH;
-    }
-    return waveCanvasEl;
-  }
-
-  function runWaterWave(stageEl, dir, sustained) {
-    const wc = ensureWaveCanvas(stageEl);
-    if (!wc) return;
-    const ctx = wc.getContext('2d');
-    if (!ctx) return;
-
-    if (waveRafId) {
-      cancelAnimationFrame(waveRafId);
-      waveRafId = null;
-    }
-
-    const w = wc.width;
-    const h = wc.height;
-    const startTs = performance.now();
-    const duration = sustained ? 900 : 520;
-    wc.classList.add('active');
-
-    function frame(now) {
-      const elapsed = now - startTs;
-      const p = Math.min(1, elapsed / duration);
-      ctx.clearRect(0, 0, w, h);
-
-      // Tabiiy, chaqnashsiz va chiziqlarsiz yengil suv qatlami harakati
-      const fade = sustained
-        ? (p < 0.18 ? p / 0.18 : (p > 0.78 ? (1 - p) / 0.22 : 1))
-        : Math.sin(p * Math.PI);
-
-      const bandW = w * 0.58;
-      const travel = w + bandW;
-      const cx = (dir < 0)
-        ? (w + bandW * 0.5 - p * travel)
-        : (-bandW * 0.5 + p * travel);
-
-      const grad = ctx.createLinearGradient(cx - bandW * 0.5, 0, cx + bandW * 0.5, 0);
-      grad.addColorStop(0.0, 'rgba(125, 211, 252, 0)');
-      grad.addColorStop(0.38, 'rgba(186, 230, 253, ' + (0.06 * fade).toFixed(3) + ')');
-      grad.addColorStop(0.55, 'rgba(224, 242, 254, ' + (0.09 * fade).toFixed(3) + ')');
-      grad.addColorStop(0.82, 'rgba(56, 189, 248, ' + (0.04 * fade).toFixed(3) + ')');
-      grad.addColorStop(1.0, 'rgba(125, 211, 252, 0)');
-
-      ctx.save();
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-      ctx.restore();
-
-      if (p < 1) {
-        waveRafId = requestAnimationFrame(frame);
-      } else {
-        ctx.clearRect(0, 0, w, h);
-        wc.classList.remove('active');
-        waveRafId = null;
-      }
-    }
-
-    waveRafId = requestAnimationFrame(frame);
-  }
-
+  // Sahifa qimirlashi o'chirildi — faqat tegilgan joyda suv halqasi chiqadi
   function triggerLiquidWobble(stageEl, kind) {
     if (!stageEl) return;
-    const now = Date.now();
-    const isRapid = (kind === 'next' || kind === 'prev') && (now - lastNavWaveTs < 480);
-    lastNavWaveTs = now;
-
-    stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
-    void stageEl.offsetWidth;
-    const cls =
-      kind === 'next' ? 'liquid-wobble-next' :
-      kind === 'prev' ? 'liquid-wobble-prev' :
-      'liquid-zoom-pulse';
-    stageEl.classList.add(cls);
-
-    if (kind === 'next') {
-      runWaterWave(stageEl, -1, isRapid); // O'ngga o'tkazsa -> chapga (o'ngdan chapga) to'lqin
-    } else if (kind === 'prev') {
-      runWaterWave(stageEl, 1, isRapid);  // Chapga o'tkazsa -> o'ngga (chapdan o'ngga) to'lqin
+    if (lastTouchX !== null && lastTouchY !== null) {
+      const rect = stageEl.getBoundingClientRect();
+      if (
+        lastTouchX >= rect.left && lastTouchX <= rect.right &&
+        lastTouchY >= rect.top && lastTouchY <= rect.bottom
+      ) {
+        spawnWaterRipple(lastTouchX, lastTouchY, stageEl);
+      }
     }
-
-    if (wobbleTimer) clearTimeout(wobbleTimer);
-    wobbleTimer = setTimeout(() => {
-      stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
-    }, isRapid ? 980 : 560);
   }
 
-  // Barcha tugmalarga barmoq tekkanda suvli to'lqin effekti
+  // Barcha tugmalarga va sahifaga barmoq tekkanda nuqtani eslab qolish + suv halqasi
   document.addEventListener('pointerdown', (e) => {
+    lastTouchX = e.clientX;
+    lastTouchY = e.clientY;
     const btn = e.target.closest('.web-btn, .nav-btn, .num-btn, .nav-circle, .nav-edge-btn');
     if (btn && !btn.disabled) {
       spawnWaterRipple(e.clientX, e.clientY, btn);
@@ -3186,7 +3081,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v19.css">
+  <link rel="stylesheet" href="/static/ui_v20.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3307,7 +3202,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v19.js"></script>
+<script src="/static/app_v20.js"></script>
 </body>
 </html>
 """
@@ -3373,9 +3268,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v19.css")
+@app.route("/static/ui_v20.css")
 def web_ui_css():
-    etag = '"wbot-ui-v19"'
+    etag = '"wbot-ui-v20"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3384,9 +3279,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v19.js")
+@app.route("/static/app_v20.js")
 def web_app_js():
-    etag = '"wbot-app-v19"'
+    etag = '"wbot-app-v20"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
