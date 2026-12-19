@@ -2176,11 +2176,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18w6';
-const PAGE_CACHE = 'wbot-pages-v18w6';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v19';
+const PAGE_CACHE = 'wbot-pages-v19';
 const SHELL_ASSETS = [
-  '/static/ui_v18w6.css',
-  '/static/app_v18w6.js',
+  '/static/ui_v19.css',
+  '/static/app_v19.js',
   '/manifest.webmanifest'
 ];
 
@@ -3186,7 +3186,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v18w6.css">
+  <link rel="stylesheet" href="/static/ui_v19.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3307,7 +3307,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v18w6.js"></script>
+<script src="/static/app_v19.js"></script>
 </body>
 </html>
 """
@@ -3373,9 +3373,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v18w6.css")
+@app.route("/static/ui_v19.css")
 def web_ui_css():
-    etag = '"wbot-ui-v18w6"'
+    etag = '"wbot-ui-v19"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3384,9 +3384,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v18w6.js")
+@app.route("/static/app_v19.js")
 def web_app_js():
-    etag = '"wbot-app-v18w6"'
+    etag = '"wbot-app-v19"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
