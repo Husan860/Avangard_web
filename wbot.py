@@ -2090,11 +2090,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v11';
-const PAGE_CACHE = 'wbot-pages-v11';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v12';
+const PAGE_CACHE = 'wbot-pages-v12';
 const SHELL_ASSETS = [
-  '/static/ui_v11.css',
-  '/static/app_v11.js',
+  '/static/ui_v12.css',
+  '/static/app_v12.js',
   '/manifest.webmanifest'
 ];
 
@@ -2981,10 +2981,15 @@ WEB_APP_JS = r"""(function () {
     }
   }, true);
 
+  // Noutbuk/kompyuterda: skrinshot vositasi (Win+Shift+S / Snipping Tool) yoki fokus yo'qolishi bilan darhol yopiladi.
+  // Telefonda esa (isMobileDevice=true) side panel va yuqori panelga umuman tegmaydi!
   if (!isMobileDevice) {
     window.addEventListener('blur', () => {
-      // Faqat Win/Cmd/Ctrl+Shift bosilgandan darhol keyin (Snipping Tool / Screenshot) yopiladi
-      if (Date.now() - lastComboModAt < 1300) {
+      activatePrivacyShield();
+      clearClipboardSafe();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
         activatePrivacyShield();
         clearClipboardSafe();
       }
@@ -3011,7 +3016,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v11.css">
+  <link rel="stylesheet" href="/static/ui_v12.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3134,7 +3139,7 @@ WEB_TEMPLATE = """<!doctype html>
   <div class="privacy-shield-title">Ekran himoyalangan</div>
   <div class="privacy-shield-sub">Davom etish uchun ekran ustiga bosing</div>
 </div>
-<script src="/static/app_v11.js"></script>
+<script src="/static/app_v12.js"></script>
 </body>
 </html>
 """
@@ -3200,9 +3205,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v11.css")
+@app.route("/static/ui_v12.css")
 def web_ui_css():
-    etag = '"wbot-ui-v11"'
+    etag = '"wbot-ui-v12"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3211,9 +3216,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v11.js")
+@app.route("/static/app_v12.js")
 def web_app_js():
-    etag = '"wbot-app-v11"'
+    etag = '"wbot-app-v12"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
