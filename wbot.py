@@ -1804,7 +1804,11 @@ h1 { font-size: 17px; margin: 0 0 8px; line-height: 1.25; text-shadow: 0 1px 6px
 }
 .slide-stage {
   position: relative;
-  width: 100%; min-height: 280px; border-radius: 14px; overflow: hidden;
+  width: 100%;
+  aspect-ratio: 210 / 297;
+  max-height: 66vh;
+  min-height: 0;
+  border-radius: 14px; overflow: hidden;
   border: 1px solid rgba(110, 231, 183, 0.28);
   background: rgba(2, 16, 18, 0.72);
   display: flex; align-items: center; justify-content: center;
@@ -1819,6 +1823,7 @@ h1 { font-size: 17px; margin: 0 0 8px; line-height: 1.25; text-shadow: 0 1px 6px
   width: 100vw !important;
   height: 100vh !important;
   height: 100dvh !important;
+  aspect-ratio: auto !important;
   max-height: none !important;
   z-index: 9999 !important;
   border-radius: 0 !important;
@@ -1879,7 +1884,7 @@ body.fs-locked .card {
 }
 .fs-close-btn:active { background: #b91c1c; }
 .viewer-canvas {
-  width: 100%; max-height: 78vh; object-fit: contain; display: block;
+  width: 100%; height: 100%; max-height: 100%; object-fit: contain; display: block;
   pointer-events: none;
   transform-origin: 0 0;
   will-change: transform;
@@ -1936,8 +1941,9 @@ body.fs-locked .card {
   user-select: none;
 }
 .side-rail {
+  position: absolute;
+  inset: 0;
   width: 36px;
-  max-height: 78vh;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -2202,11 +2208,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v17';
-const PAGE_CACHE = 'wbot-pages-v17';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18';
+const PAGE_CACHE = 'wbot-pages-v18';
 const SHELL_ASSETS = [
-  '/static/ui_v17.css',
-  '/static/app_v17.js',
+  '/static/ui_v18.css',
+  '/static/app_v18.js',
   '/manifest.webmanifest'
 ];
 
@@ -3121,7 +3127,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v17.css">
+  <link rel="stylesheet" href="/static/ui_v18.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3242,7 +3248,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v17.js"></script>
+<script src="/static/app_v18.js"></script>
 </body>
 </html>
 """
@@ -3308,9 +3314,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v17.css")
+@app.route("/static/ui_v18.css")
 def web_ui_css():
-    etag = '"wbot-ui-v17"'
+    etag = '"wbot-ui-v18"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3319,9 +3325,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v17.js")
+@app.route("/static/app_v18.js")
 def web_app_js():
-    etag = '"wbot-app-v17"'
+    etag = '"wbot-app-v18"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
