@@ -2115,27 +2115,34 @@ body.fs-locked .card {
 .slide-stage::after { display: none !important; content: none !important; }
 .water-wave-canvas { display: none !important; }
 
-/* Faqat tegilgan joydan tarqaladigan yengil suv halqasi */
+/* Oqishga yaqin, tagi ko'rinadigan shaffof suv halqasi */
 .water-ripple {
   position: absolute;
-  width: 20px;
-  height: 20px;
-  margin-left: -10px;
-  margin-top: -10px;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
   border-radius: 50%;
   pointer-events: none;
   z-index: 18;
-  border: 1.5px solid rgba(224, 242, 254, 0.58);
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.22) 0%, rgba(186, 230, 253, 0.10) 55%, transparent 80%);
-  transform: translate3d(0, 0, 0) scale(0.4);
-  opacity: 0.78;
+  border: 1.5px solid rgba(255, 255, 255, 0.52);
+  background: radial-gradient(
+    circle,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(240, 249, 255, 0.04) 52%,
+    rgba(255, 255, 255, 0.20) 78%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  transform: translate3d(0, 0, 0) scale(0.35);
+  opacity: 0.72;
   will-change: transform, opacity;
-  animation: waterRippleExpand 0.58s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
+  animation: waterRippleExpand 0.65s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
 }
+
 @keyframes waterRippleExpand {
-  0%   { transform: translate3d(0, 0, 0) scale(0.4); opacity: 0.78; }
-  65%  { opacity: 0.32; }
-  100% { transform: translate3d(0, 0, 0) scale(4.2); opacity: 0; }
+  0%   { transform: translate3d(0, 0, 0) scale(0.35); opacity: 0.72; }
+  60%  { opacity: 0.30; }
+  100% { transform: translate3d(0, 0, 0) scale(4.6); opacity: 0; }
 }
 .web-btn, .nav-btn, .num-btn {
   position: relative;
@@ -2156,11 +2163,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v20';
-const PAGE_CACHE = 'wbot-pages-v20';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v21';
+const PAGE_CACHE = 'wbot-pages-v21';
 const SHELL_ASSETS = [
-  '/static/ui_v20.css',
-  '/static/app_v20.js',
+  '/static/ui_v21.css',
+  '/static/app_v21.js',
   '/manifest.webmanifest'
 ];
 
@@ -2255,7 +2262,7 @@ WEB_APP_JS = r"""(function () {
     navigator.storage.persist().catch(() => {});
   }
 
-  // ===== SUVLI OYNA (FAQAT TEGILGAN JOYDA YENGIL SUV TO'LQINI, SAHIFA QIMIRLAMAYDI) =====
+  // ===== FAQAT TEGILGAN JOYDA SHAFFOF SUV HALQASI (SAHIFA QIMIRLAMAYDI, CHAQLASH YO'Q) =====
   let lastTouchX = null;
   let lastTouchY = null;
 
@@ -2271,27 +2278,16 @@ WEB_APP_JS = r"""(function () {
     container.appendChild(el);
     setTimeout(() => {
       if (el.parentNode) el.parentNode.removeChild(el);
-    }, 620);
+    }, 680);
   }
 
   // Diagonal chaqnash butunlay o'chirildi
   function runWaterWave() {}
 
-  // Sahifa qimirlashi o'chirildi — faqat tegilgan joyda suv halqasi chiqadi
-  function triggerLiquidWobble(stageEl, kind) {
-    if (!stageEl) return;
-    if (lastTouchX !== null && lastTouchY !== null) {
-      const rect = stageEl.getBoundingClientRect();
-      if (
-        lastTouchX >= rect.left && lastTouchX <= rect.right &&
-        lastTouchY >= rect.top && lastTouchY <= rect.bottom
-      ) {
-        spawnWaterRipple(lastTouchX, lastTouchY, stageEl);
-      }
-    }
-  }
+  // Sahifa qimirlashi butunlay o'chirildi
+  function triggerLiquidWobble() {}
 
-  // Barcha tugmalarga va sahifaga barmoq tekkanda nuqtani eslab qolish + suv halqasi
+  // Barmoq yoki sichqoncha tekkanda faqat o'sha joyda shaffof suv halqasi chiqadi
   document.addEventListener('pointerdown', (e) => {
     lastTouchX = e.clientX;
     lastTouchY = e.clientY;
@@ -3081,7 +3077,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v20.css">
+  <link rel="stylesheet" href="/static/ui_v21.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3202,7 +3198,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v20.js"></script>
+<script src="/static/app_v21.js"></script>
 </body>
 </html>
 """
@@ -3268,9 +3264,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v20.css")
+@app.route("/static/ui_v21.css")
 def web_ui_css():
-    etag = '"wbot-ui-v20"'
+    etag = '"wbot-ui-v21"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3279,9 +3275,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v20.js")
+@app.route("/static/app_v21.js")
 def web_app_js():
-    etag = '"wbot-app-v20"'
+    etag = '"wbot-app-v21"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
