@@ -1699,194 +1699,1134 @@ def process_xlsx(file_path: str, prefix: str, topic_title: str) -> list:
 
 # ==================== CLIENT-POWERED SPA WEB INTERFACE (INDEXEDDB + CANVAS + ADMIN DELETE) ====================
 
+WEB_UI_CSS = """* { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: #f8fafc;
+  user-select: none;
+  -webkit-user-select: none;
+  /* iPhone Liquid Glass / Suvga o'xshash chuqur moviy fon (100% telefon brauzeri chizadi) */
+  background-color: #061529;
+  background-image:
+    radial-gradient(circle at 14% 16%, rgba(56, 189, 248, 0.36) 0%, transparent 42%),
+    radial-gradient(circle at 86% 22%, rgba(14, 165, 233, 0.28) 0%, transparent 45%),
+    radial-gradient(circle at 50% 84%, rgba(6, 182, 212, 0.26) 0%, transparent 50%),
+    radial-gradient(circle at 22% 76%, rgba(37, 99, 235, 0.24) 0%, transparent 45%),
+    linear-gradient(145deg, #061529 0%, #0b2545 48%, #09304d 100%);
+  background-attachment: fixed;
+}
+.wrap { max-width: 1120px; margin: 0 auto; padding: 16px; }
+@media print {
+  body { display: none !important; }
+}
+h1 { font-size: 21px; margin: 0 0 6px; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.28); }
+.sub { color: #bae6fd; font-size: 14px; margin-bottom: 14px; }
+.action-bar {
+  display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: 10px; margin-bottom: 14px;
+}
+.btn-group { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Tepadagi asosiy tugmalar: shaffof osmonrang (moviy) Liquid Glass */
+.web-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 9px 14px; border-radius: 12px;
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  background: rgba(56, 189, 248, 0.22);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 12px rgba(2, 132, 199, 0.18);
+  color: #f0f9ff;
+  text-decoration: none;
+  font-size: 14px; font-weight: 600; cursor: pointer;
+  transition: background .16s, transform .12s, border-color .16s;
+}
+.web-btn:hover {
+  background: rgba(56, 189, 248, 0.35);
+  border-color: rgba(186, 230, 253, 0.72);
+}
+.web-btn:active { transform: scale(0.98); }
+
+/* Rangli tugmalar o'z rangida qoladi */
+.web-btn.primary {
+  background: #2563eb; border-color: #3b82f6; color: #fff;
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+}
+.web-btn.primary:hover { background: #1d4ed8; }
+.web-btn.success {
+  background: #16a34a; border-color: #22c55e; color: #fff;
+  box-shadow: 0 4px 14px rgba(22, 163, 74, 0.35);
+}
+.web-btn.success:hover { background: #15803d; }
+.web-btn.danger {
+  background: #dc2626; border-color: #ef4444; color: #fff;
+  box-shadow: 0 4px 14px rgba(220, 38, 38, 0.35);
+}
+.web-btn.danger:hover { background: #b91c1c; }
+.web-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Darslar kartochkasi: shaffof yashil oynasimon (Glassmorphism) */
+.card {
+  background: rgba(10, 44, 34, 0.52);
+  border: 1px solid rgba(110, 231, 183, 0.26);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 12px 32px rgba(2, 6, 23, 0.38);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-radius: 16px;
+  padding: 14px;
+  margin-bottom: 16px;
+}
+.lesson-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 13px 10px;
+  border-bottom: 1px solid rgba(110, 231, 183, 0.16);
+}
+.lesson-row:last-child { border-bottom: none; }
+.lesson-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.topic-link { font-weight: 700; font-size: 17px; color: #f8fafc; text-decoration: none; }
+.topic-link:hover { color: #6ee7b7; }
+.badge {
+  display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.24);
+  border: 1px solid rgba(110, 231, 183, 0.35);
+  color: #a7f3d0; margin-left: 6px; text-transform: uppercase;
+}
+.lesson-meta { color: #a7f3d0; opacity: 0.85; font-size: 13px; margin-top: 4px; }
+.num-btns { display: flex; flex-wrap: wrap; gap: 7px; }
+.num-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 38px; height: 38px; padding: 0 11px; border-radius: 10px;
+  background: rgba(56, 189, 248, 0.24);
+  border: 1px solid rgba(125, 211, 252, 0.38);
+  color: #f0f9ff; text-decoration: none; font-weight: 700;
+  cursor: pointer; transition: background .12s, transform .1s;
+}
+.num-btn:hover { background: rgba(56, 189, 248, 0.40); }
+.num-btn.active {
+  background: #16a34a;
+  border-color: #22c55e;
+  color: #fff;
+}
+.slide-stage {
+  position: relative;
+  width: 100%; min-height: 280px; border-radius: 14px; overflow: hidden;
+  border: 1px solid rgba(110, 231, 183, 0.28);
+  background: rgba(2, 16, 18, 0.72);
+  display: flex; align-items: center; justify-content: center;
+  touch-action: none;
+  cursor: zoom-in;
+}
+.slide-stage.zoomed { cursor: grab; }
+.slide-stage.dragging { cursor: grabbing; }
+.slide-stage.is-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-height: none !important;
+  z-index: 9999 !important;
+  border-radius: 0 !important;
+  border: none !important;
+  margin: 0 !important;
+  background: #020617 !important;
+}
+.slide-stage.is-fullscreen .viewer-canvas {
+  max-height: 100dvh !important;
+  max-width: 100vw !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+body.fs-locked {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+}
+.fs-topbar {
+  position: absolute;
+  top: 12px; left: 12px; right: 12px;
+  z-index: 20;
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.slide-stage.is-fullscreen .fs-topbar,
+.slide-stage:fullscreen .fs-topbar {
+  display: flex;
+}
+.fs-badge {
+  background: rgba(10, 25, 47, 0.78);
+  border: 1px solid rgba(125, 211, 252, 0.35);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 6px 12px;
+  border-radius: 10px;
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+.fs-close-btn {
+  background: rgba(220, 38, 38, 0.92);
+  border: 1px solid #ef4444;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 7px 14px;
+  border-radius: 10px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.fs-close-btn:active { background: #b91c1c; }
+.viewer-canvas {
+  width: 100%; max-height: 78vh; object-fit: contain; display: block;
+  pointer-events: none;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+.zoom-controls {
+  position: absolute;
+  bottom: 10px; right: 10px; z-index: 15;
+  display: flex; align-items: center; gap: 6px;
+  background: rgba(10, 25, 47, 0.72);
+  border: 1px solid rgba(125, 211, 252, 0.32);
+  padding: 5px 8px; border-radius: 12px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.zoom-btn {
+  background: rgba(56, 189, 248, 0.20); color: #f8fafc;
+  border: 1px solid rgba(125, 211, 252, 0.38);
+  border-radius: 7px; min-width: 32px; height: 30px; padding: 0 8px;
+  font-size: 14px; font-weight: 700; cursor: pointer;
+}
+.zoom-btn:hover { background: rgba(56, 189, 248, 0.36); }
+.zoom-level {
+  color: #f472b6; font-size: 12px; font-weight: 700; min-width: 42px; text-align: center;
+}
+.loader-pill {
+  position: absolute;
+  top: 10px; right: 10px; z-index: 12;
+  background: rgba(10, 25, 47, 0.80);
+  border: 1px solid rgba(125, 211, 252, 0.35);
+  color: #7dd3fc;
+  font-size: 12px; font-weight: 600;
+  padding: 4px 10px; border-radius: 999px;
+  backdrop-filter: blur(8px);
+  display: none;
+}
+.nav-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.nav-btn {
+  background: rgba(56, 189, 248, 0.22);
+  border: 1px solid rgba(125, 211, 252, 0.42);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f0f9ff; text-decoration: none; padding: 10px 18px;
+  border-radius: 12px; font-weight: 600; cursor: pointer; font-size: 15px;
+  transition: background .15s;
+}
+.nav-btn:hover { background: rgba(56, 189, 248, 0.35); }
+.nav-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+.nav-btn.primary:hover { background: #1d4ed8; }
+.nav-btn:disabled { opacity: 0.4; pointer-events: none; }
+.alert-box {
+  background: rgba(15, 34, 58, 0.65);
+  border: 1px solid rgba(239, 68, 68, 0.72);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-radius: 16px;
+  padding: 24px; text-align: center; margin-top: 40px;
+}
+.status-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.id-pill {
+  display: inline-block;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(236, 72, 153, 0.55);
+  color: #f472b6; font-weight: 700; padding: 4px 10px; border-radius: 8px;
+  font-size: 13px;
+}
+.cache-pill {
+  display: inline-block;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(110, 231, 183, 0.32);
+  color: #4ade80; font-weight: 600; padding: 4px 10px; border-radius: 8px;
+  font-size: 12px;
+}
+
+/* ===== SUVLI OYNA (LIQUID GLASS RIPPLE & WOBBLE) ANIMATSIYALARI ===== */
+.slide-stage::after {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  pointer-events: none;
+  z-index: 8;
+  opacity: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 30%,
+    rgba(186, 230, 253, 0.22) 48%,
+    rgba(255, 255, 255, 0.34) 50%,
+    rgba(56, 189, 248, 0.18) 54%,
+    transparent 70%
+  );
+  transform: translateX(-65%) skewX(-12deg);
+}
+.slide-stage.liquid-wobble-next {
+  animation: liquidWobbleNext 0.44s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.slide-stage.liquid-wobble-prev {
+  animation: liquidWobblePrev 0.44s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.slide-stage.liquid-zoom-pulse {
+  animation: liquidZoomPulse 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.slide-stage.liquid-wobble-next::after,
+.slide-stage.liquid-wobble-prev::after,
+.slide-stage.liquid-zoom-pulse::after {
+  animation: liquidSheen 0.46s ease-out;
+}
+@keyframes liquidWobbleNext {
+  0%   { transform: scale(1, 1) translateX(0); }
+  25%  { transform: scale(0.985, 1.015) translateX(-8px); }
+  55%  { transform: scale(1.01, 0.992) translateX(4px); }
+  80%  { transform: scale(0.997, 1.003) translateX(-1px); }
+  100% { transform: scale(1, 1) translateX(0); }
+}
+@keyframes liquidWobblePrev {
+  0%   { transform: scale(1, 1) translateX(0); }
+  25%  { transform: scale(0.985, 1.015) translateX(8px); }
+  55%  { transform: scale(1.01, 0.992) translateX(-4px); }
+  80%  { transform: scale(0.997, 1.003) translateX(1px); }
+  100% { transform: scale(1, 1) translateX(0); }
+}
+@keyframes liquidZoomPulse {
+  0%   { transform: scale(1, 1); }
+  35%  { transform: scale(1.012, 0.99); }
+  70%  { transform: scale(0.996, 1.005); }
+  100% { transform: scale(1, 1); }
+}
+@keyframes liquidSheen {
+  0%   { opacity: 0; transform: translateX(-65%) skewX(-12deg); }
+  35%  { opacity: 0.95; }
+  100% { opacity: 0; transform: translateX(65%) skewX(-12deg); }
+}
+.water-ripple {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  margin-left: -11px;
+  margin-top: -11px;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 18;
+  border: 2px solid rgba(186, 230, 253, 0.72);
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.35) 0%, rgba(56, 189, 248, 0.16) 55%, transparent 75%);
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.45), inset 0 0 8px rgba(255, 255, 255, 0.35);
+  transform: scale(0.4);
+  opacity: 0.92;
+  animation: waterRippleExpand 0.62s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+@keyframes waterRippleExpand {
+  0%   { transform: scale(0.35); opacity: 0.92; }
+  60%  { opacity: 0.48; }
+  100% { transform: scale(6.8); opacity: 0; }
+}
+.web-btn, .nav-btn, .num-btn {
+  position: relative;
+  overflow: hidden;
+}
+"""
+
+
+WEB_MANIFEST_JSON = """{
+  "name": "Avangard Darslar",
+  "short_name": "Darslar",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#061529",
+  "theme_color": "#0b2545",
+  "orientation": "any"
+}
+"""
+
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v3';
+const PAGE_CACHE = 'wbot-pages-v3';
+const SHELL_ASSETS = [
+  '/static/ui_v3.css',
+  '/static/app_v3.js',
+  '/manifest.webmanifest'
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => {})
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys
+          .filter((k) => k !== SHELL_CACHE && k !== PAGE_CACHE)
+          .map((k) => caches.delete(k))
+      )
+    )
+  );
+  self.clients.claim();
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  // 1. Statik dizayn va JS fayllari: 100% telefondan (0 KB server yuklamasi)
+  if (url.pathname.startsWith('/static/') || url.pathname === '/manifest.webmanifest') {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((resp) => {
+          if (resp && resp.ok) {
+            const copy = resp.clone();
+            caches.open(SHELL_CACHE).then((c) => c.put(req, copy)).catch(() => {});
+          }
+          return resp;
+        });
+      })
+    );
+    return;
+  }
+
+  // 2. Dars sahifasi HTMLi: bir marta ochilgach telefondan darhol ochiladi (app kabi)
+  if (url.pathname.startsWith('/deck/')) {
+    const cacheKey = new Request(url.origin + url.pathname);
+    event.respondWith(
+      caches.open(PAGE_CACHE).then((cache) =>
+        cache.match(cacheKey).then((cached) => {
+          const networkPromise = fetch(req).then((resp) => {
+            if (resp && resp.ok && resp.status === 200) {
+              cache.put(cacheKey, resp.clone()).catch(() => {});
+            } else if (resp && (resp.status === 403 || resp.status === 404)) {
+              cache.delete(cacheKey).catch(() => {});
+            }
+            return resp;
+          }).catch(() => cached);
+          return cached || networkPromise;
+        })
+      )
+    );
+  }
+});
+"""
+
+WEB_APP_JS = """(function () {
+  const CFG = window.__WBOT_CFG__ || {};
+  const tg = window.Telegram && window.Telegram.WebApp;
+
+  if (tg) {
+    try {
+      tg.ready();
+      tg.expand();
+    } catch (e) {}
+  }
+
+  function haptic(style) {
+    try {
+      if (tg && tg.HapticFeedback && typeof tg.HapticFeedback.impactOccurred === 'function') {
+        tg.HapticFeedback.impactOccurred(style || 'light');
+      }
+    } catch (e) {}
+  }
+
+  // ===== 0. PWA SERVICE WORKER + PERSISTENT STORAGE (TELEFON XOTIRASIDA SAQLASH) =====
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+  }
+  if (navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persist().catch(() => {});
+  }
+
+  // ===== SUVLI OYNA (WATER-GLASS RIPPLE & WOBBLE) =====
+  function spawnWaterRipple(clientX, clientY, container) {
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    const el = document.createElement('span');
+    el.className = 'water-ripple';
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    container.appendChild(el);
+    setTimeout(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 650);
+  }
+
+  let wobbleTimer = null;
+  function triggerLiquidWobble(stageEl, kind) {
+    if (!stageEl) return;
+    stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
+    void stageEl.offsetWidth;
+    const cls =
+      kind === 'next' ? 'liquid-wobble-next' :
+      kind === 'prev' ? 'liquid-wobble-prev' :
+      'liquid-zoom-pulse';
+    stageEl.classList.add(cls);
+    if (wobbleTimer) clearTimeout(wobbleTimer);
+    wobbleTimer = setTimeout(() => {
+      stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
+    }, 480);
+  }
+
+  // Barcha tugmalarga barmoq tekkanda suvli to'lqin effekti
+  document.addEventListener('pointerdown', (e) => {
+    const btn = e.target.closest('.web-btn, .nav-btn, .num-btn');
+    if (btn && !btn.disabled) {
+      spawnWaterRipple(e.clientX, e.clientY, btn);
+      haptic('light');
+    }
+  }, { passive: true });
+
+  window.closeMiniApp = function () {
+    if (tg && typeof tg.close === 'function') {
+      tg.close();
+    } else {
+      window.close();
+    }
+  };
+
+  window.toggleFullscreen = function (forceState) {
+    const stage = document.querySelector('.slide-stage');
+    if (!stage) return;
+    const isCurrentlyFs = stage.classList.contains('is-fullscreen') || !!document.fullscreenElement;
+    const enterFs = (typeof forceState === 'boolean') ? forceState : !isCurrentlyFs;
+
+    if (enterFs) {
+      stage.classList.add('is-fullscreen');
+      document.body.classList.add('fs-locked');
+      if (typeof window.resetZoom === 'function') window.resetZoom();
+      const reqFs = stage.requestFullscreen || stage.webkitRequestFullscreen;
+      if (reqFs && !document.fullscreenElement) {
+        try {
+          const p = reqFs.call(stage);
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (e) {}
+      }
+    } else {
+      stage.classList.remove('is-fullscreen');
+      document.body.classList.remove('fs-locked');
+      if (typeof window.resetZoom === 'function') window.resetZoom();
+      if (document.fullscreenElement) {
+        const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+        if (exitFs) {
+          try {
+            const p = exitFs.call(document);
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (e) {}
+        }
+      }
+    }
+  };
+
+  document.addEventListener('fullscreenchange', () => {
+    const stage = document.querySelector('.slide-stage');
+    if (!stage) return;
+    if (!document.fullscreenElement && stage.classList.contains('is-fullscreen')) {
+      stage.classList.remove('is-fullscreen');
+      document.body.classList.remove('fs-locked');
+      if (typeof window.resetZoom === 'function') window.resetZoom();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const stage = document.querySelector('.slide-stage');
+      if (stage && stage.classList.contains('is-fullscreen')) {
+        window.toggleFullscreen(false);
+      }
+    }
+  });
+
+  // ===== HOME PAGE (ADMIN DELETE) =====
+  if (CFG.mode === 'home') {
+    window.deleteDeck = async function (msgId, title, redirectHome, btnEl) {
+      if (!confirm('«' + title + '» darsini 1-kanaldan ham, JSON bazadan ham butunlay o\'chirishni tasdiqlaysizmi?')) {
+        return;
+      }
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '⏳ O\'chirilmoqda...';
+      }
+      try {
+        const resp = await fetch('/api/delete_deck/' + msgId + '?t=' + encodeURIComponent(CFG.token || ''), {
+          method: 'POST',
+          credentials: 'same-origin'
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+          alert('❌ O\'chirishda xatolik: ' + (data.error || resp.statusText));
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = '🗑 O\'chirish';
+          }
+          return;
+        }
+        const row = document.getElementById('deck-row-' + msgId);
+        if (row) row.remove();
+        if (document.querySelectorAll('.lesson-row').length === 0) {
+          const card = document.getElementById('decksCard');
+          if (card) card.innerHTML = '<p>Hali faol darslar yuklanmagan.</p>';
+        }
+      } catch (e) {
+        alert('❌ Tarmoq xatoligi: ' + e.message);
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = '🗑 O\'chirish';
+        }
+      }
+    };
+    return;
+  }
+
+  if (CFG.mode !== 'deck') return;
+
+  // ===== DECK VIEWER MODE =====
+  const DECK_TITLE = CFG.deckTitle || '';
+  const DECK_MSG_ID = CFG.deckMsgId || 0;
+  const SLIDES = CFG.slides || [];
+  const TOKEN = CFG.token || '';
+  const USER_UID = CFG.userUid || 0;
+  let curIdx = CFG.pageIdx || 0;
+  const memBlobCache = {};
+  const inflight = {};
+
+  // Telefon xotirasida ruxsat etilgan dars holatini saqlash
+  try {
+    const savedState = JSON.parse(localStorage.getItem('wbot_app_state_v3') || '{}');
+    savedState.uid = USER_UID;
+    savedState.decks = savedState.decks || {};
+    savedState.decks[String(DECK_MSG_ID)] = {
+      title: DECK_TITLE,
+      total: SLIDES.length,
+      ts: Date.now()
+    };
+    localStorage.setItem('wbot_app_state_v3', JSON.stringify(savedState));
+  } catch (e) {}
+
+  window.deleteCurrentDeck = async function () {
+    if (!confirm('«' + DECK_TITLE + '» darsini 1-kanaldan ham, JSON bazadan ham butunlay o\'chirishni tasdiqlaysizmi?')) {
+      return;
+    }
+    const btn = document.getElementById('delDeckBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ O\'chirilmoqda...';
+    }
+    try {
+      const resp = await fetch('/api/delete_deck/' + DECK_MSG_ID + '?t=' + encodeURIComponent(TOKEN), {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        alert('❌ O\'chirishda xatolik: ' + (data.error || resp.statusText));
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '🗑 Darsni o\'chirish';
+        }
+        return;
+      }
+      alert('✅ Dars 1-kanaldan va JSON bazadan o\'chirildi!');
+      window.location.href = '/?t=' + encodeURIComponent(TOKEN);
+    } catch (e) {
+      alert('❌ Tarmoq xatoligi: ' + e.message);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🗑 Darsni o\'chirish';
+      }
+    }
+  };
+
+  // ===== 1. TELEFON BRAUZER XOTIRASI (IndexedDB) =====
+  const DB_NAME = 'lesson_client_cache_v1';
+  const STORE_NAME = 'slides';
+  const MAX_PHONE_ITEMS = 180;
+
+  function openPhoneDB() {
+    return new Promise((resolve) => {
+      if (!window.indexedDB) return resolve(null);
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+          st.createIndex('ts', 'ts', { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    });
+  }
+
+  async function getFromPhoneDB(key) {
+    if (memBlobCache[key]) return memBlobCache[key];
+    const db = await openPhoneDB();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(key);
+      req.onsuccess = () => {
+        const rec = req.result;
+        if (rec && rec.blob) {
+          memBlobCache[key] = rec.blob;
+          resolve(rec.blob);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    });
+  }
+
+  async function putToPhoneDB(key, blob) {
+    memBlobCache[key] = blob;
+    const db = await openPhoneDB();
+    if (!db) return;
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put({ key: key, blob: blob, ts: Date.now() });
+      const countReq = store.count();
+      countReq.onsuccess = () => {
+        if (countReq.result > MAX_PHONE_ITEMS) {
+          const idx = store.index('ts');
+          const cur = idx.openCursor();
+          let deleted = 0;
+          const toDel = countReq.result - MAX_PHONE_ITEMS;
+          cur.onsuccess = (ev) => {
+            const cursor = ev.target.result;
+            if (cursor && deleted < toDel) {
+              store.delete(cursor.primaryKey);
+              deleted++;
+              cursor.continue();
+            }
+          };
+        }
+      };
+    } catch (e) {}
+  }
+
+  function imgUrl(fname) {
+    return '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
+  }
+
+  async function fetchSlideBlob(idx, updateBadge) {
+    if (idx < 0 || idx >= SLIDES.length) return null;
+    const fname = SLIDES[idx].image;
+    const cacheKey = DECK_MSG_ID + ':' + fname;
+
+    const cached = await getFromPhoneDB(cacheKey);
+    if (cached) {
+      if (updateBadge) {
+        document.getElementById('cacheStatus').textContent = '⚡ Telefon xotirasidan ochildi (0 KB trafik)';
+      }
+      return cached;
+    }
+
+    if (inflight[cacheKey]) return inflight[cacheKey];
+
+    inflight[cacheKey] = (async () => {
+      try {
+        const resp = await fetch(imgUrl(fname), { credentials: 'same-origin' });
+        if (resp.status === 429) {
+          if (updateBadge) {
+            const errMsg = await resp.text();
+            document.getElementById('cacheStatus').textContent = '⚠️ ' + (errMsg || 'Kunlik limit tugadi');
+          }
+          return null;
+        }
+        if (!resp.ok) return null;
+        const blob = await resp.blob();
+        await putToPhoneDB(cacheKey, blob);
+        if (updateBadge) {
+          document.getElementById('cacheStatus').textContent = '⚡ Server RAMdan yuklandi va telefon keshiga saqlandi';
+        }
+        return blob;
+      } catch (e) {
+        return null;
+      } finally {
+        delete inflight[cacheKey];
+      }
+    })();
+
+    return inflight[cacheKey];
+  }
+
+  // ===== 2. DOIMIY KO'RINIB TURADIGAN WATERMARK TO'RI =====
+  let currentBmp = null;
+
+  function renderCanvasFrame() {
+    if (!currentBmp) return;
+    const canvas = document.getElementById('slideCanvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+
+    if (canvas.width !== currentBmp.width || canvas.height !== currentBmp.height) {
+      canvas.width = currentBmp.width;
+      canvas.height = currentBmp.height;
+    }
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(currentBmp, 0, 0);
+
+    ctx.save();
+    const fontSize = Math.max(24, Math.round(canvas.width / 29));
+    ctx.font = '800 ' + fontSize + 'px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    ctx.fillStyle = 'rgba(236, 72, 153, 0.40)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = Math.max(1.5, Math.round(fontSize / 18));
+
+    const stepX = Math.max(230, Math.round(canvas.width / 3.5));
+    const stepY = Math.max(165, Math.round(canvas.height / 4.6));
+    const label = 'ID:' + USER_UID;
+
+    let rowIdx = 0;
+    for (let y = stepY * 0.45; y < canvas.height + stepY * 0.45; y += stepY) {
+      const rowShift = (rowIdx % 2 === 1) ? (stepX * 0.5) : 0;
+      for (let x = (stepX * 0.35) - stepX + rowShift; x < canvas.width + stepX; x += stepX) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(-22 * Math.PI / 180);
+        ctx.strokeText(label, 0, 0);
+        ctx.fillText(label, 0, 0);
+        ctx.restore();
+      }
+      rowIdx++;
+    }
+    ctx.restore();
+  }
+
+  async function drawBlobToCanvas(blob) {
+    const bmp = await createImageBitmap(blob);
+    if (currentBmp) {
+      try { currentBmp.close(); } catch (e) {}
+    }
+    currentBmp = bmp;
+    renderCanvasFrame();
+  }
+
+  const stageEl = document.getElementById('slideStage');
+  const canvasEl = document.getElementById('slideCanvas');
+  const zoomLevelEl = document.getElementById('zoomLevel');
+  const MIN_SCALE = 1;
+  const MAX_SCALE = 5;
+  let zoomScale = 1;
+  let panX = 0;
+  let panY = 0;
+  let isInitialLoad = true;
+
+  function clampPan() {
+    const w = canvasEl.offsetWidth || stageEl.clientWidth;
+    const h = canvasEl.offsetHeight || stageEl.clientHeight;
+    if (zoomScale <= 1.001) {
+      zoomScale = 1;
+      panX = 0;
+      panY = 0;
+      return;
+    }
+    const minX = w - w * zoomScale;
+    const minY = h - h * zoomScale;
+    panX = Math.min(0, Math.max(minX, panX));
+    panY = Math.min(0, Math.max(minY, panY));
+  }
+
+  function applyTransform() {
+    clampPan();
+    canvasEl.style.transform = 'translate3d(' + panX.toFixed(1) + 'px, ' + panY.toFixed(1) + 'px, 0) scale(' + zoomScale.toFixed(3) + ')';
+    if (zoomLevelEl) {
+      zoomLevelEl.textContent = Math.round(zoomScale * 100) + '%';
+    }
+    stageEl.classList.toggle('zoomed', zoomScale > 1.01);
+  }
+
+  function zoomAtClientPoint(newScale, clientX, clientY, withRipple) {
+    const rect = canvasEl.getBoundingClientRect();
+    const baseLeft = rect.left - panX;
+    const baseTop = rect.top - panY;
+    const clampedScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, newScale));
+    if (clampedScale === zoomScale) return;
+
+    const localX = (clientX - baseLeft - panX) / zoomScale;
+    const localY = (clientY - baseTop - panY) / zoomScale;
+
+    zoomScale = clampedScale;
+    panX = (clientX - baseLeft) - localX * zoomScale;
+    panY = (clientY - baseTop) - localY * zoomScale;
+    applyTransform();
+    if (withRipple) {
+      spawnWaterRipple(clientX, clientY, stageEl);
+      triggerLiquidWobble(stageEl, 'zoom');
+      haptic('light');
+    }
+  }
+
+  window.zoomStep = function (delta) {
+    const rect = stageEl.getBoundingClientRect();
+    zoomAtClientPoint(zoomScale + delta, rect.left + rect.width / 2, rect.top + rect.height / 2, true);
+  };
+
+  window.resetZoom = function () {
+    zoomScale = 1;
+    panX = 0;
+    panY = 0;
+    applyTransform();
+  };
+
+  window.stepPage = function (delta) { window.goPage(curIdx + delta); };
+
+  window.goPage = async function (idx) {
+    if (idx < 0 || idx >= SLIDES.length) return;
+    const prevIdx = curIdx;
+    window.resetZoom();
+    curIdx = idx;
+    const s = SLIDES[curIdx];
+    const loader = document.getElementById('loaderPill');
+
+    if (!isInitialLoad && idx !== prevIdx) {
+      triggerLiquidWobble(stageEl, idx > prevIdx ? 'next' : 'prev');
+      haptic('light');
+    }
+    isInitialLoad = false;
+
+    document.getElementById('headTitle').textContent = DECK_TITLE + ' — Sahifa ' + (curIdx + 1) + ' / ' + SLIDES.length;
+    const fsBadge = document.getElementById('fsPageBadge');
+    if (fsBadge) fsBadge.textContent = (curIdx + 1) + ' / ' + SLIDES.length;
+    document.getElementById('captionText').innerHTML = '<strong>' + (curIdx + 1) + ' / ' + SLIDES.length + '</strong> — ' + s.title;
+    document.getElementById('prevBtn').disabled = (curIdx <= 0);
+    document.getElementById('nextBtn').disabled = (curIdx >= SLIDES.length - 1);
+
+    const btns = document.getElementById('numBtns').children;
+    for (let i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', i === curIdx);
+    }
+    const q = '?page=' + curIdx + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
+    history.replaceState(null, '', q);
+
+    loader.style.display = 'block';
+    const blob = await fetchSlideBlob(curIdx, true);
+    if (blob && curIdx === idx) {
+      await drawBlobToCanvas(blob);
+    }
+    loader.style.display = 'none';
+
+    fetchSlideBlob(curIdx + 1, false);
+    fetchSlideBlob(curIdx + 2, false);
+    fetchSlideBlob(curIdx + 3, false);
+    fetchSlideBlob(curIdx - 1, false);
+  };
+
+  window.prefetchAllToPhone = async function () {
+    const btn = document.getElementById('prefetchAllBtn');
+    btn.disabled = true;
+    for (let i = 0; i < SLIDES.length; i++) {
+      btn.textContent = '📥 Yuklanmoqda: ' + (i + 1) + '/' + SLIDES.length;
+      const ok = await fetchSlideBlob(i, false);
+      if (!ok) {
+        btn.textContent = '⚠️ Limitga yetildi (' + i + '/' + SLIDES.length + ')';
+        btn.disabled = false;
+        return;
+      }
+    }
+    btn.textContent = '✅ Telefon keshida (' + SLIDES.length + ' bet)';
+    document.getElementById('cacheStatus').textContent = '✅ Barcha sahifalar telefon xotirasida tayyor';
+  };
+
+  // Sichqoncha g'ildiragi bilan zoom
+  let wheelWobbleCooldown = 0;
+  stageEl.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+    const now = Date.now();
+    const doRipple = (now - wheelWobbleCooldown > 280);
+    if (doRipple) wheelWobbleCooldown = now;
+    zoomAtClientPoint(zoomScale * factor, e.clientX, e.clientY, doRipple);
+  }, { passive: false });
+
+  // Desktop double-click zoom
+  stageEl.addEventListener('dblclick', (e) => {
+    if (e.target.closest('#zoomControls')) return;
+    e.preventDefault();
+    if (zoomScale > 1.2) {
+      window.resetZoom();
+      spawnWaterRipple(e.clientX, e.clientY, stageEl);
+      triggerLiquidWobble(stageEl, 'zoom');
+    } else {
+      zoomAtClientPoint(2.6, e.clientX, e.clientY, true);
+    }
+  });
+
+  // Sichqoncha bilan surish
+  let isMouseDragging = false;
+  let dragStartX = 0, dragStartY = 0, dragOrigX = 0, dragOrigY = 0;
+  stageEl.addEventListener('mousedown', (e) => {
+    if (e.target.closest('#zoomControls')) return;
+    spawnWaterRipple(e.clientX, e.clientY, stageEl);
+    if (zoomScale <= 1.01) return;
+    isMouseDragging = true;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragOrigX = panX;
+    dragOrigY = panY;
+    stageEl.classList.add('dragging');
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!isMouseDragging) return;
+    panX = dragOrigX + (e.clientX - dragStartX);
+    panY = dragOrigY + (e.clientY - dragStartY);
+    applyTransform();
+  });
+  window.addEventListener('mouseup', () => {
+    if (!isMouseDragging) return;
+    isMouseDragging = false;
+    stageEl.classList.remove('dragging');
+  });
+
+  // Mobil: pinch-to-zoom, pan, double-tap, swipe + suvli oyna to'lqini
+  let pinchActive = false;
+  let pinchStartDist = 0;
+  let pinchStartScale = 1;
+  let touchPanActive = false;
+  let touchStartX = 0, touchStartY = 0;
+  let touchOrigPanX = 0, touchOrigPanY = 0;
+  let lastTapTime = 0, lastTapX = 0, lastTapY = 0;
+  let touchSwiping = false;
+
+  function touchDistance(t1, t2) {
+    return Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+  }
+
+  stageEl.addEventListener('touchstart', (e) => {
+    if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      pinchActive = true;
+      touchPanActive = false;
+      touchSwiping = false;
+      pinchStartDist = touchDistance(e.touches[0], e.touches[1]) || 1;
+      pinchStartScale = zoomScale;
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      spawnWaterRipple(midX, midY, stageEl);
+    } else if (e.touches.length === 1) {
+      const t = e.touches[0];
+      spawnWaterRipple(t.clientX, t.clientY, stageEl);
+      const now = Date.now();
+      if (now - lastTapTime < 300 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 40) {
+        e.preventDefault();
+        if (zoomScale > 1.2) {
+          window.resetZoom();
+          triggerLiquidWobble(stageEl, 'zoom');
+          haptic('light');
+        } else {
+          zoomAtClientPoint(2.6, t.clientX, t.clientY, true);
+        }
+        lastTapTime = 0;
+        return;
+      }
+      lastTapTime = now;
+      lastTapX = t.clientX;
+      lastTapY = t.clientY;
+
+      touchStartX = t.clientX;
+      touchStartY = t.clientY;
+      touchOrigPanX = panX;
+      touchOrigPanY = panY;
+      touchPanActive = (zoomScale > 1.01);
+      touchSwiping = (zoomScale <= 1.01);
+    }
+  }, { passive: false });
+
+  stageEl.addEventListener('touchmove', (e) => {
+    if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
+    if (pinchActive && e.touches.length === 2) {
+      e.preventDefault();
+      const dist = touchDistance(e.touches[0], e.touches[1]);
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const targetScale = pinchStartScale * (dist / pinchStartDist);
+      zoomAtClientPoint(targetScale, midX, midY, false);
+    } else if (touchPanActive && e.touches.length === 1) {
+      e.preventDefault();
+      panX = touchOrigPanX + (e.touches[0].clientX - touchStartX);
+      panY = touchOrigPanY + (e.touches[0].clientY - touchStartY);
+      applyTransform();
+    } else if (touchSwiping && e.touches.length === 1) {
+      const dx = e.touches[0].clientX - touchStartX;
+      const dy = e.touches[0].clientY - touchStartY;
+      if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy)) {
+        e.preventDefault();
+      }
+    }
+  }, { passive: false });
+
+  stageEl.addEventListener('touchend', (e) => {
+    if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
+    if (pinchActive) {
+      if (e.touches.length < 2) {
+        pinchActive = false;
+        triggerLiquidWobble(stageEl, 'zoom');
+        if (zoomScale <= 1.02) window.resetZoom();
+      }
+      return;
+    }
+    if (touchPanActive) {
+      touchPanActive = false;
+      return;
+    }
+    if (touchSwiping && zoomScale <= 1.01 && e.changedTouches && e.changedTouches.length) {
+      touchSwiping = false;
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
+      if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        if (dx < 0) window.goPage(curIdx + 1);
+        else window.goPage(curIdx - 1);
+      }
+    }
+    touchSwiping = false;
+  }, { passive: true });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight') window.goPage(curIdx + 1);
+    if (e.key === 'ArrowLeft') window.goPage(curIdx - 1);
+    if (e.key === '+' || e.key === '=') window.zoomStep(0.5);
+    if (e.key === '-') window.zoomStep(-0.5);
+    if (e.key === '0') window.resetZoom();
+  });
+
+  window.goPage(curIdx);
+})();
+"""
+
 WEB_TEMPLATE = """<!doctype html>
 <html lang="uz">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=3">
+  <meta name="theme-color" content="#0b2545">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
+  <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <style>
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body { margin: 0; background: #0f172a; color: #f8fafc; user-select: none; -webkit-user-select: none; }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 16px; }
-    @media print {
-      body { display: none !important; }
-    }
-    h1 { font-size: 21px; margin: 0 0 6px; }
-    .sub { color: #94a3b8; font-size: 14px; margin-bottom: 14px; }
-    .action-bar {
-      display: flex; flex-wrap: wrap; align-items: center;
-      justify-content: space-between; gap: 10px; margin-bottom: 14px;
-    }
-    .btn-group { display: flex; flex-wrap: wrap; gap: 8px; }
-    .web-btn {
-      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-      padding: 9px 14px; border-radius: 10px; border: 1px solid #475569;
-      background: #1e293b; color: #f8fafc; text-decoration: none;
-      font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s;
-    }
-    .web-btn:hover { background: #334155; }
-    .web-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
-    .web-btn.primary:hover { background: #1d4ed8; }
-    .web-btn.success { background: #16a34a; border-color: #16a34a; color: #fff; }
-    .web-btn.success:hover { background: #15803d; }
-    .web-btn.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
-    .web-btn.danger:hover { background: #b91c1c; }
-    .web-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 14px; margin-bottom: 16px; }
-    .lesson-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 10px; border-bottom: 1px solid #334155; }
-    .lesson-row:last-child { border-bottom: none; }
-    .lesson-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .topic-link { font-weight: 700; font-size: 17px; color: #f8fafc; text-decoration: none; }
-    .topic-link:hover { color: #60a5fa; }
-    .badge {
-      display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px;
-      border-radius: 6px; background: #334155; color: #93c5fd; margin-left: 6px; text-transform: uppercase;
-    }
-    .lesson-meta { color: #94a3b8; font-size: 13px; margin-top: 4px; }
-    .num-btns { display: flex; flex-wrap: wrap; gap: 7px; }
-    .num-btn {
-      display: inline-flex; align-items: center; justify-content: center;
-      min-width: 38px; height: 38px; padding: 0 11px; border-radius: 9px;
-      background: #2563eb; color: #fff; text-decoration: none; font-weight: 700;
-      border: none; cursor: pointer; transition: background .12s;
-    }
-    .num-btn:hover { background: #1d4ed8; }
-    .num-btn.active { background: #16a34a; }
-    .slide-stage {
-      position: relative;
-      width: 100%; min-height: 280px; border-radius: 12px; overflow: hidden;
-      border: 1px solid #334155; background: #020617;
-      display: flex; align-items: center; justify-content: center;
-      touch-action: none;
-      cursor: zoom-in;
-    }
-    .slide-stage.zoomed {
-      cursor: grab;
-    }
-    .slide-stage.dragging {
-      cursor: grabbing;
-    }
-    .slide-stage.is-fullscreen {
-      position: fixed !important;
-      inset: 0 !important;
-      width: 100vw !important;
-      height: 100vh !important;
-      height: 100dvh !important;
-      max-height: none !important;
-      z-index: 9999 !important;
-      border-radius: 0 !important;
-      border: none !important;
-      margin: 0 !important;
-      background: #020617 !important;
-    }
-    .slide-stage.is-fullscreen .viewer-canvas {
-      max-height: 100dvh !important;
-      max-width: 100vw !important;
-      width: 100% !important;
-      height: 100% !important;
-    }
-    body.fs-locked {
-      overflow: hidden !important;
-      overscroll-behavior: none !important;
-    }
-    .fs-topbar {
-      position: absolute;
-      top: 12px; left: 12px; right: 12px;
-      z-index: 20;
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      pointer-events: none;
-    }
-    .slide-stage.is-fullscreen .fs-topbar,
-    .slide-stage:fullscreen .fs-topbar {
-      display: flex;
-    }
-    .fs-badge {
-      background: rgba(15, 23, 42, 0.82);
-      border: 1px solid #334155;
-      color: #f8fafc;
-      font-size: 13px;
-      font-weight: 700;
-      padding: 6px 12px;
-      border-radius: 10px;
-      backdrop-filter: blur(4px);
-      pointer-events: auto;
-    }
-    .fs-close-btn {
-      background: rgba(220, 38, 38, 0.92);
-      border: 1px solid #ef4444;
-      color: #fff;
-      font-size: 14px;
-      font-weight: 700;
-      padding: 7px 14px;
-      border-radius: 10px;
-      cursor: pointer;
-      pointer-events: auto;
-    }
-    .fs-close-btn:active {
-      background: #b91c1c;
-    }
-    .viewer-canvas {
-      width: 100%; max-height: 78vh; object-fit: contain; display: block;
-      pointer-events: none;
-      transform-origin: 0 0;
-      will-change: transform;
-    }
-    .zoom-controls {
-      position: absolute;
-      bottom: 10px; right: 10px; z-index: 15;
-      display: flex; align-items: center; gap: 6px;
-      background: rgba(15, 23, 42, 0.82);
-      border: 1px solid #334155;
-      padding: 5px 8px; border-radius: 10px;
-      backdrop-filter: blur(4px);
-    }
-    .zoom-btn {
-      background: #1e293b; color: #f8fafc; border: 1px solid #475569;
-      border-radius: 7px; min-width: 32px; height: 30px; padding: 0 8px;
-      font-size: 14px; font-weight: 700; cursor: pointer;
-    }
-    .zoom-btn:hover { background: #334155; }
-    .zoom-level {
-      color: #f472b6; font-size: 12px; font-weight: 700; min-width: 42px; text-align: center;
-    }
-
-    .loader-pill {
-      position: absolute;
-      top: 10px; right: 10px; z-index: 12;
-      background: rgba(15, 23, 42, 0.85);
-      border: 1px solid #334155;
-      color: #93c5fd;
-      font-size: 12px; font-weight: 600;
-      padding: 4px 10px; border-radius: 999px;
-      display: none;
-    }
-    .nav-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
-    .nav-btn {
-      background: #334155; color: #fff; text-decoration: none; padding: 10px 18px;
-      border-radius: 10px; font-weight: 600; border: none; cursor: pointer; font-size: 15px;
-    }
-    .nav-btn.primary { background: #2563eb; }
-    .nav-btn:disabled { opacity: 0.4; pointer-events: none; }
-    .alert-box {
-      background: #1e293b; border: 1px solid #ef4444; border-radius: 14px;
-      padding: 24px; text-align: center; margin-top: 40px;
-    }
-    .status-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
-    .id-pill {
-      display: inline-block; background: #0f172a; border: 1px solid rgba(236, 72, 153, 0.55);
-      color: #f472b6; font-weight: 700; padding: 4px 10px; border-radius: 8px;
-      font-size: 13px;
-    }
-    .cache-pill {
-      display: inline-block; background: #0f172a; border: 1px solid #334155;
-      color: #4ade80; font-weight: 600; padding: 4px 10px; border-radius: 8px;
-      font-size: 12px;
-    }
-  </style>
+  <link rel="stylesheet" href="/static/ui_v3.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -1939,47 +2879,9 @@ WEB_TEMPLATE = """<!doctype html>
         <p>Hali faol darslar yuklanmagan.</p>
       {% endif %}
     </div>
-    {% if is_admin %}
     <script>
-      const ADMIN_TOKEN = {{ token | tojson }};
-      async function deleteDeck(msgId, title, redirectHome, btnEl) {
-        if (!confirm('«' + title + '» darsini 1-kanaldan ham, JSON bazadan ham butunlay o\\'chirishni tasdiqlaysizmi?')) {
-          return;
-        }
-        if (btnEl) {
-          btnEl.disabled = true;
-          btnEl.textContent = '⏳ O\\'chirilmoqda...';
-        }
-        try {
-          const resp = await fetch('/api/delete_deck/' + msgId + '?t=' + encodeURIComponent(ADMIN_TOKEN), {
-            method: 'POST',
-            credentials: 'same-origin'
-          });
-          const data = await resp.json().catch(() => ({}));
-          if (!resp.ok || !data.ok) {
-            alert('❌ O\\'chirishda xatolik: ' + (data.error || resp.statusText));
-            if (btnEl) {
-              btnEl.disabled = false;
-              btnEl.textContent = '🗑 O\\'chirish';
-            }
-            return;
-          }
-          const row = document.getElementById('deck-row-' + msgId);
-          if (row) row.remove();
-          if (document.querySelectorAll('.lesson-row').length === 0) {
-            const card = document.getElementById('decksCard');
-            if (card) card.innerHTML = '<p>Hali faol darslar yuklanmagan.</p>';
-          }
-        } catch (e) {
-          alert('❌ Tarmoq xatoligi: ' + e.message);
-          if (btnEl) {
-            btnEl.disabled = false;
-            btnEl.textContent = '🗑 O\\'chirish';
-          }
-        }
-      }
+      window.__WBOT_CFG__ = { mode: 'home', token: {{ token | tojson }} };
     </script>
-    {% endif %}
   {% else %}
     <div class="action-bar">
       <div class="btn-group">
@@ -1987,7 +2889,7 @@ WEB_TEMPLATE = """<!doctype html>
           <a class="web-btn" href="/?t={{ token }}">📚 Barcha darslar</a>
         {% endif %}
         <button type="button" class="web-btn" onclick="goPage(0)">⏮ 1-bet</button>
-        <button type="button" class="web-btn" onclick="goPage(SLIDES.length - 1)">⏭ Oxirgi bet</button>
+        <button type="button" class="web-btn" onclick="goPage({{ total - 1 }})">⏭ Oxirgi bet</button>
       </div>
       <div class="btn-group">
         <button type="button" class="web-btn" id="prefetchAllBtn" onclick="prefetchAllToPhone()">📥 Telefon keshiga saqlash</button>
@@ -2001,7 +2903,7 @@ WEB_TEMPLATE = """<!doctype html>
     <div class="card">
       <div class="status-row">
         <div class="id-pill">🛡 Himoyalangan ko'rish • ID: {{ user_uid }}</div>
-        <div class="cache-pill" id="cacheStatus">⚡ Server va telefon xotirasi tayyor</div>
+        <div class="cache-pill" id="cacheStatus">⚡ App va telefon xotirasi tayyor</div>
       </div>
       <h1 id="headTitle">{{ deck.title }} — Sahifa {{ page_idx + 1 }} / {{ total }}</h1>
       <div class="num-btns" id="numBtns" style="margin-bottom: 14px;">
@@ -2024,563 +2926,25 @@ WEB_TEMPLATE = """<!doctype html>
         </div>
       </div>
       <div class="nav-bar">
-        <button type="button" id="prevBtn" class="nav-btn" onclick="goPage(curIdx - 1)">⬅️ Oldingi</button>
+        <button type="button" id="prevBtn" class="nav-btn" onclick="stepPage(-1)">⬅️ Oldingi</button>
         <span id="captionText"><strong>{{ page_idx + 1 }} / {{ total }}</strong> — {{ slide.title }}</span>
-        <button type="button" id="nextBtn" class="nav-btn primary" onclick="goPage(curIdx + 1)">Keyingi ➡️</button>
+        <button type="button" id="nextBtn" class="nav-btn primary" onclick="stepPage(1)">Keyingi ➡️</button>
       </div>
     </div>
     <script>
-      const DECK_TITLE = {{ deck.title | tojson }};
-      const DECK_MSG_ID = {{ deck.msg_id | tojson }};
-      const SLIDES = {{ deck.slides | tojson }};
-      const TOKEN = {{ token | tojson }};
-      const USER_UID = {{ user_uid | tojson }};
-      let curIdx = {{ page_idx }};
-      const memBlobCache = {};
-      const inflight = {};
-
-      async function deleteCurrentDeck() {
-        if (!confirm('«' + DECK_TITLE + '» darsini 1-kanaldan ham, JSON bazadan ham butunlay o\\'chirishni tasdiqlaysizmi?')) {
-          return;
-        }
-        const btn = document.getElementById('delDeckBtn');
-        if (btn) {
-          btn.disabled = true;
-          btn.textContent = '⏳ O\\'chirilmoqda...';
-        }
-        try {
-          const resp = await fetch('/api/delete_deck/' + DECK_MSG_ID + '?t=' + encodeURIComponent(TOKEN), {
-            method: 'POST',
-            credentials: 'same-origin'
-          });
-          const data = await resp.json().catch(() => ({}));
-          if (!resp.ok || !data.ok) {
-            alert('❌ O\\'chirishda xatolik: ' + (data.error || resp.statusText));
-            if (btn) {
-              btn.disabled = false;
-              btn.textContent = '🗑 Darsni o\\'chirish';
-            }
-            return;
-          }
-          alert('✅ Dars 1-kanaldan va JSON bazadan o\\'chirildi!');
-          window.location.href = '/?t=' + encodeURIComponent(TOKEN);
-        } catch (e) {
-          alert('❌ Tarmoq xatoligi: ' + e.message);
-          if (btn) {
-            btn.disabled = false;
-            btn.textContent = '🗑 Darsni o\\'chirish';
-          }
-        }
-      }
-
-      // ===== 1. TELEFON BRAUZER XOTIRASI (IndexedDB) =====
-      const DB_NAME = 'lesson_client_cache_v1';
-      const STORE_NAME = 'slides';
-      const MAX_PHONE_ITEMS = 180;
-
-      function openPhoneDB() {
-        return new Promise((resolve) => {
-          if (!window.indexedDB) return resolve(null);
-          const req = indexedDB.open(DB_NAME, 1);
-          req.onupgradeneeded = (e) => {
-            const db = e.target.result;
-            if (!db.objectStoreNames.contains(STORE_NAME)) {
-              const st = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-              st.createIndex('ts', 'ts', { unique: false });
-            }
-          };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
-        });
-      }
-
-      async function getFromPhoneDB(key) {
-        if (memBlobCache[key]) return memBlobCache[key];
-        const db = await openPhoneDB();
-        if (!db) return null;
-        return new Promise((resolve) => {
-          const tx = db.transaction(STORE_NAME, 'readonly');
-          const req = tx.objectStore(STORE_NAME).get(key);
-          req.onsuccess = () => {
-            const rec = req.result;
-            if (rec && rec.blob) {
-              memBlobCache[key] = rec.blob;
-              resolve(rec.blob);
-            } else {
-              resolve(null);
-            }
-          };
-          req.onerror = () => resolve(null);
-        });
-      }
-
-      async function putToPhoneDB(key, blob) {
-        memBlobCache[key] = blob;
-        const db = await openPhoneDB();
-        if (!db) return;
-        try {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          store.put({ key: key, blob: blob, ts: Date.now() });
-          const countReq = store.count();
-          countReq.onsuccess = () => {
-            if (countReq.result > MAX_PHONE_ITEMS) {
-              const idx = store.index('ts');
-              const cur = idx.openCursor();
-              let deleted = 0;
-              const toDel = countReq.result - MAX_PHONE_ITEMS;
-              cur.onsuccess = (ev) => {
-                const cursor = ev.target.result;
-                if (cursor && deleted < toDel) {
-                  store.delete(cursor.primaryKey);
-                  deleted++;
-                  cursor.continue();
-                }
-              };
-            }
-          };
-        } catch (e) {}
-      }
-
-      function imgUrl(fname) {
-        return '/img/' + fname + '?mid=' + encodeURIComponent(DECK_MSG_ID) + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
-      }
-
-      async function fetchSlideBlob(idx, updateBadge) {
-        if (idx < 0 || idx >= SLIDES.length) return null;
-        const fname = SLIDES[idx].image;
-        const cacheKey = DECK_MSG_ID + ':' + fname;
-
-        const cached = await getFromPhoneDB(cacheKey);
-        if (cached) {
-          if (updateBadge) {
-            document.getElementById('cacheStatus').textContent = '⚡ Telefon xotirasidan ochildi (0 KB trafik)';
-          }
-          return cached;
-        }
-
-        if (inflight[cacheKey]) return inflight[cacheKey];
-
-        inflight[cacheKey] = (async () => {
-          try {
-            const resp = await fetch(imgUrl(fname), { credentials: 'same-origin' });
-            if (resp.status === 429) {
-              if (updateBadge) {
-                const errMsg = await resp.text();
-                document.getElementById('cacheStatus').textContent = '⚠️ ' + (errMsg || 'Kunlik limit tugadi');
-              }
-              return null;
-            }
-            if (!resp.ok) return null;
-            const blob = await resp.blob();
-            await putToPhoneDB(cacheKey, blob);
-            if (updateBadge) {
-              document.getElementById('cacheStatus').textContent = '⚡ Server RAMdan yuklandi va telefon keshiga saqlandi';
-            }
-            return blob;
-          } catch (e) {
-            return null;
-          } finally {
-            delete inflight[cacheKey];
-          }
-        })();
-
-        return inflight[cacheKey];
-      }
-
-      // ===== 2. DOIMIY KO'RINIB TURADIGAN WATERMARK TO'RI =====
-      let currentBmp = null;
-
-      function renderCanvasFrame() {
-        if (!currentBmp) return;
-        const canvas = document.getElementById('slideCanvas');
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-
-        if (canvas.width !== currentBmp.width || canvas.height !== currentBmp.height) {
-          canvas.width = currentBmp.width;
-          canvas.height = currentBmp.height;
-        }
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(currentBmp, 0, 0);
-
-        ctx.save();
-        const fontSize = Math.max(24, Math.round(canvas.width / 29));
-        ctx.font = '800 ' + fontSize + 'px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-
-        // Doimiy pushti to'r (40% shaffoflik, blursiz, har bir foydalanuvchining o'z ID raqami)
-        ctx.shadowBlur = 0;
-        ctx.shadowColor = 'transparent';
-        ctx.fillStyle = 'rgba(236, 72, 153, 0.40)';
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-        ctx.lineWidth = Math.max(1.5, Math.round(fontSize / 18));
-
-        const stepX = Math.max(230, Math.round(canvas.width / 3.5));
-        const stepY = Math.max(165, Math.round(canvas.height / 4.6));
-        const label = 'ID:' + USER_UID;
-
-        let rowIdx = 0;
-        for (let y = stepY * 0.45; y < canvas.height + stepY * 0.45; y += stepY) {
-          const rowShift = (rowIdx % 2 === 1) ? (stepX * 0.5) : 0;
-          for (let x = (stepX * 0.35) - stepX + rowShift; x < canvas.width + stepX; x += stepX) {
-            ctx.save();
-            ctx.translate(x, y);
-            ctx.rotate(-22 * Math.PI / 180);
-            ctx.strokeText(label, 0, 0);
-            ctx.fillText(label, 0, 0);
-            ctx.restore();
-          }
-          rowIdx++;
-        }
-        ctx.restore();
-      }
-
-      async function drawBlobToCanvas(blob) {
-        const bmp = await createImageBitmap(blob);
-        if (currentBmp) {
-          try { currentBmp.close(); } catch (e) {}
-        }
-        currentBmp = bmp;
-        renderCanvasFrame();
-      }
-
-      async function goPage(idx) {
-        if (idx < 0 || idx >= SLIDES.length) return;
-        if (typeof resetZoom === 'function') resetZoom();
-        curIdx = idx;
-        const s = SLIDES[curIdx];
-        const loader = document.getElementById('loaderPill');
-
-        document.getElementById('headTitle').textContent = DECK_TITLE + ' — Sahifa ' + (curIdx + 1) + ' / ' + SLIDES.length;
-        const fsBadge = document.getElementById('fsPageBadge');
-        if (fsBadge) fsBadge.textContent = (curIdx + 1) + ' / ' + SLIDES.length;
-        document.getElementById('captionText').innerHTML = '<strong>' + (curIdx + 1) + ' / ' + SLIDES.length + '</strong> — ' + s.title;
-        document.getElementById('prevBtn').disabled = (curIdx <= 0);
-        document.getElementById('nextBtn').disabled = (curIdx >= SLIDES.length - 1);
-
-        const btns = document.getElementById('numBtns').children;
-        for (let i = 0; i < btns.length; i++) {
-          btns[i].classList.toggle('active', i === curIdx);
-        }
-        const q = '?page=' + curIdx + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
-        history.replaceState(null, '', q);
-
-        loader.style.display = 'block';
-        const blob = await fetchSlideBlob(curIdx, true);
-        if (blob && curIdx === idx) {
-          await drawBlobToCanvas(blob);
-        }
-        loader.style.display = 'none';
-
-        // Keyingi 3 ta va oldingi 1 ta sahifani fonda oldindan yuklash
-        fetchSlideBlob(curIdx + 1, false);
-        fetchSlideBlob(curIdx + 2, false);
-        fetchSlideBlob(curIdx + 3, false);
-        fetchSlideBlob(curIdx - 1, false);
-      }
-
-      async function prefetchAllToPhone() {
-        const btn = document.getElementById('prefetchAllBtn');
-        btn.disabled = true;
-        for (let i = 0; i < SLIDES.length; i++) {
-          btn.textContent = '📥 Yuklanmoqda: ' + (i + 1) + '/' + SLIDES.length;
-          const ok = await fetchSlideBlob(i, false);
-          if (!ok) {
-            btn.textContent = '⚠️ Limitga yetildi (' + i + '/' + SLIDES.length + ')';
-            btn.disabled = false;
-            return;
-          }
-        }
-        btn.textContent = '✅ Telefon keshida (' + SLIDES.length + ' bet)';
-        document.getElementById('cacheStatus').textContent = '✅ Barcha sahifalar telefon xotirasida tayyor';
-      }
-
-      // ===== 3. HAR BIR NUQTANI YAQINLASHTIRISH (PINCH, WHEEL, DOUBLE-TAP, PAN) =====
-      const stageEl = document.getElementById('slideStage');
-      const canvasEl = document.getElementById('slideCanvas');
-      const zoomLevelEl = document.getElementById('zoomLevel');
-      const MIN_SCALE = 1;
-      const MAX_SCALE = 5;
-      let zoomScale = 1;
-      let panX = 0;
-      let panY = 0;
-
-      function clampPan() {
-        const w = canvasEl.offsetWidth || stageEl.clientWidth;
-        const h = canvasEl.offsetHeight || stageEl.clientHeight;
-        if (zoomScale <= 1.001) {
-          zoomScale = 1;
-          panX = 0;
-          panY = 0;
-          return;
-        }
-        const minX = w - w * zoomScale;
-        const minY = h - h * zoomScale;
-        panX = Math.min(0, Math.max(minX, panX));
-        panY = Math.min(0, Math.max(minY, panY));
-      }
-
-      function applyTransform() {
-        clampPan();
-        canvasEl.style.transform = 'translate3d(' + panX.toFixed(1) + 'px, ' + panY.toFixed(1) + 'px, 0) scale(' + zoomScale.toFixed(3) + ')';
-        if (zoomLevelEl) {
-          zoomLevelEl.textContent = Math.round(zoomScale * 100) + '%';
-        }
-        stageEl.classList.toggle('zoomed', zoomScale > 1.01);
-      }
-
-      function zoomAtClientPoint(newScale, clientX, clientY) {
-        const rect = canvasEl.getBoundingClientRect();
-        // Transformatsiyadan oldingi canvas bazaviy koordinatasi (stage ichida)
-        const baseLeft = rect.left - panX;
-        const baseTop = rect.top - panY;
-        const clampedScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, newScale));
-        if (clampedScale === zoomScale) return;
-
-        // Bosilgan/tanlangan nuqtani canvas ichidagi asl koordinataga o'girish
-        const localX = (clientX - baseLeft - panX) / zoomScale;
-        const localY = (clientY - baseTop - panY) / zoomScale;
-
-        zoomScale = clampedScale;
-        panX = (clientX - baseLeft) - localX * zoomScale;
-        panY = (clientY - baseTop) - localY * zoomScale;
-        applyTransform();
-      }
-
-      function zoomStep(delta) {
-        const rect = stageEl.getBoundingClientRect();
-        zoomAtClientPoint(zoomScale + delta, rect.left + rect.width / 2, rect.top + rect.height / 2);
-      }
-
-      function resetZoom() {
-        zoomScale = 1;
-        panX = 0;
-        panY = 0;
-        applyTransform();
-      }
-
-      // Sichqoncha g'ildiragi bilan aynan kursor turgan nuqtani yaqinlashtirish
-      stageEl.addEventListener('wheel', (e) => {
-        e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
-        zoomAtClientPoint(zoomScale * factor, e.clientX, e.clientY);
-      }, { passive: false });
-
-      // Ikki marta bosish (desktop) bilan aynan o'sha nuqtani yaqinlashtirish / qaytarish
-      stageEl.addEventListener('dblclick', (e) => {
-        if (e.target.closest('#zoomControls')) return;
-        e.preventDefault();
-        if (zoomScale > 1.2) resetZoom();
-        else zoomAtClientPoint(2.6, e.clientX, e.clientY);
-      });
-
-      // Sichqoncha bilan surish (pan)
-      let isMouseDragging = false;
-      let dragStartX = 0, dragStartY = 0, dragOrigX = 0, dragOrigY = 0;
-      stageEl.addEventListener('mousedown', (e) => {
-        if (e.target.closest('#zoomControls')) return;
-        if (zoomScale <= 1.01) return;
-        isMouseDragging = true;
-        dragStartX = e.clientX;
-        dragStartY = e.clientY;
-        dragOrigX = panX;
-        dragOrigY = panY;
-        stageEl.classList.add('dragging');
-      });
-      window.addEventListener('mousemove', (e) => {
-        if (!isMouseDragging) return;
-        panX = dragOrigX + (e.clientX - dragStartX);
-        panY = dragOrigY + (e.clientY - dragStartY);
-        applyTransform();
-      });
-      window.addEventListener('mouseup', () => {
-        if (!isMouseDragging) return;
-        isMouseDragging = false;
-        stageEl.classList.remove('dragging');
-      });
-
-      // Mobil: 2 barmoq (pinch-to-zoom aynan barmoqlar orasidagi nuqtaga), 1 barmoq (surish/swipe), 2 marta tegish (double-tap)
-      let pinchActive = false;
-      let pinchStartDist = 0;
-      let pinchStartScale = 1;
-      let touchPanActive = false;
-      let touchStartX = 0, touchStartY = 0;
-      let touchOrigPanX = 0, touchOrigPanY = 0;
-      let lastTapTime = 0, lastTapX = 0, lastTapY = 0;
-
-      function touchDistance(t1, t2) {
-        const dx = t2.clientX - t1.clientX;
-        const dy = t2.clientY - t1.clientY;
-        return Math.hypot(dx, dy);
-      }
-
-      let touchSwiping = false;
-
-      stageEl.addEventListener('touchstart', (e) => {
-        if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
-        if (e.touches.length === 2) {
-          e.preventDefault();
-          pinchActive = true;
-          touchPanActive = false;
-          touchSwiping = false;
-          pinchStartDist = touchDistance(e.touches[0], e.touches[1]) || 1;
-          pinchStartScale = zoomScale;
-        } else if (e.touches.length === 1) {
-          const t = e.touches[0];
-          const now = Date.now();
-          if (now - lastTapTime < 300 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 40) {
-            e.preventDefault();
-            if (zoomScale > 1.2) resetZoom();
-            else zoomAtClientPoint(2.6, t.clientX, t.clientY);
-            lastTapTime = 0;
-            return;
-          }
-          lastTapTime = now;
-          lastTapX = t.clientX;
-          lastTapY = t.clientY;
-
-          touchStartX = t.clientX;
-          touchStartY = t.clientY;
-          touchOrigPanX = panX;
-          touchOrigPanY = panY;
-          touchPanActive = (zoomScale > 1.01);
-          touchSwiping = (zoomScale <= 1.01);
-        }
-      }, { passive: false });
-
-      stageEl.addEventListener('touchmove', (e) => {
-        if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
-        if (pinchActive && e.touches.length === 2) {
-          e.preventDefault();
-          const dist = touchDistance(e.touches[0], e.touches[1]);
-          const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-          const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-          const targetScale = pinchStartScale * (dist / pinchStartDist);
-          zoomAtClientPoint(targetScale, midX, midY);
-        } else if (touchPanActive && e.touches.length === 1) {
-          e.preventDefault();
-          panX = touchOrigPanX + (e.touches[0].clientX - touchStartX);
-          panY = touchOrigPanY + (e.touches[0].clientY - touchStartY);
-          applyTransform();
-        } else if (touchSwiping && e.touches.length === 1) {
-          const dx = e.touches[0].clientX - touchStartX;
-          const dy = e.touches[0].clientY - touchStartY;
-          if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy)) {
-            e.preventDefault();
-          }
-        }
-      }, { passive: false });
-
-      stageEl.addEventListener('touchend', (e) => {
-        if (e.target.closest('#zoomControls') || e.target.closest('#fsTopbar')) return;
-        if (pinchActive) {
-          if (e.touches.length < 2) {
-            pinchActive = false;
-            if (zoomScale <= 1.02) resetZoom();
-          }
-          return;
-        }
-        if (touchPanActive) {
-          touchPanActive = false;
-          return;
-        }
-        // Faqat zoom 100% bo'lganda 1 barmoq bilan o'ngga/chapga surib sahifa almashtirish
-        if (touchSwiping && zoomScale <= 1.01 && e.changedTouches && e.changedTouches.length) {
-          touchSwiping = false;
-          const dx = e.changedTouches[0].clientX - touchStartX;
-          const dy = e.changedTouches[0].clientY - touchStartY;
-          if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.15) {
-            if (dx < 0) goPage(curIdx + 1);
-            else goPage(curIdx - 1);
-          }
-        }
-        touchSwiping = false;
-      }, { passive: true });
-
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowRight') goPage(curIdx + 1);
-        if (e.key === 'ArrowLeft') goPage(curIdx - 1);
-        if (e.key === '+' || e.key === '=') zoomStep(0.5);
-        if (e.key === '-') zoomStep(-0.5);
-        if (e.key === '0') resetZoom();
-      });
-
-      goPage(curIdx);
+      window.__WBOT_CFG__ = {
+        mode: 'deck',
+        deckTitle: {{ deck.title | tojson }},
+        deckMsgId: {{ deck.msg_id | tojson }},
+        slides: {{ deck.slides | tojson }},
+        token: {{ token | tojson }},
+        userUid: {{ user_uid | tojson }},
+        pageIdx: {{ page_idx }}
+      };
     </script>
   {% endif %}
 </div>
-<script>
-  function closeMiniApp() {
-    const tg = window.Telegram && window.Telegram.WebApp;
-    if (tg && typeof tg.close === 'function') {
-      tg.close();
-    } else {
-      window.close();
-    }
-  }
-
-  function toggleFullscreen(forceState) {
-    const stage = document.querySelector('.slide-stage');
-    if (!stage) return;
-    const isCurrentlyFs = stage.classList.contains('is-fullscreen') || !!document.fullscreenElement;
-    const enterFs = (typeof forceState === 'boolean') ? forceState : !isCurrentlyFs;
-
-    if (enterFs) {
-      stage.classList.add('is-fullscreen');
-      document.body.classList.add('fs-locked');
-      if (typeof resetZoom === 'function') resetZoom();
-      const reqFs = stage.requestFullscreen || stage.webkitRequestFullscreen;
-      if (reqFs && !document.fullscreenElement) {
-        try {
-          const p = reqFs.call(stage);
-          if (p && typeof p.catch === 'function') p.catch(() => {});
-        } catch (e) {}
-      }
-    } else {
-      stage.classList.remove('is-fullscreen');
-      document.body.classList.remove('fs-locked');
-      if (typeof resetZoom === 'function') resetZoom();
-      if (document.fullscreenElement) {
-        const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
-        if (exitFs) {
-          try {
-            const p = exitFs.call(document);
-            if (p && typeof p.catch === 'function') p.catch(() => {});
-          } catch (e) {}
-        }
-      }
-    }
-  }
-
-  document.addEventListener('fullscreenchange', () => {
-    const stage = document.querySelector('.slide-stage');
-    if (!stage) return;
-    if (!document.fullscreenElement && stage.classList.contains('is-fullscreen')) {
-      stage.classList.remove('is-fullscreen');
-      document.body.classList.remove('fs-locked');
-      if (typeof resetZoom === 'function') resetZoom();
-    }
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      const stage = document.querySelector('.slide-stage');
-      if (stage && stage.classList.contains('is-fullscreen')) {
-        toggleFullscreen(false);
-      }
-    }
-  });
-
-  (function () {
-    const tg = window.Telegram && window.Telegram.WebApp;
-    if (tg) {
-      tg.ready();
-      tg.expand();
-    }
-  })();
-</script>
+<script src="/static/app_v3.js"></script>
 </body>
 </html>
 """
@@ -2644,6 +3008,43 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
 
     touch_user_activity(tg_id)
     return u, ""
+
+
+@app.route("/static/ui_v3.css")
+def web_ui_css():
+    etag = '"wbot-ui-v3"'
+    if request.headers.get("If-None-Match") == etag:
+        return Response(status=304)
+    resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
+    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    resp.headers["ETag"] = etag
+    return resp
+
+
+@app.route("/static/app_v3.js")
+def web_app_js():
+    etag = '"wbot-app-v3"'
+    if request.headers.get("If-None-Match") == etag:
+        return Response(status=304)
+    resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
+    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    resp.headers["ETag"] = etag
+    return resp
+
+
+@app.route("/sw.js")
+def web_sw_js():
+    resp = Response(WEB_SW_JS, mimetype="application/javascript; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Service-Worker-Allowed"] = "/"
+    return resp
+
+
+@app.route("/manifest.webmanifest")
+def web_manifest():
+    resp = Response(WEB_MANIFEST_JSON, mimetype="application/manifest+json; charset=utf-8")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
 
 
 @app.route("/")
