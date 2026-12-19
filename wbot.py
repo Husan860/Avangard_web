@@ -1716,55 +1716,48 @@ body {
     linear-gradient(145deg, #061529 0%, #0b2545 48%, #09304d 100%);
   background-attachment: fixed;
 }
-.wrap { max-width: 1120px; margin: 0 auto; padding: 16px; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 10px 12px; }
 @media print {
   body { display: none !important; }
 }
-h1 { font-size: 21px; margin: 0 0 6px; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.28); }
+h1 { font-size: 17px; margin: 0 0 8px; line-height: 1.25; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.28); }
 .sub { color: #bae6fd; font-size: 14px; margin-bottom: 14px; }
 .action-bar {
   display: flex; flex-wrap: wrap; align-items: center;
-  justify-content: space-between; gap: 10px; margin-bottom: 14px;
+  justify-content: space-between; gap: 6px; margin-bottom: 10px;
 }
-.btn-group { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn-group { display: flex; flex-wrap: wrap; gap: 6px; }
 
-/* Tepadagi asosiy tugmalar: shaffof osmonrang (moviy) Liquid Glass */
+/* Barcha tugmalar: eng oxirgi iOS Liquid Glass kabi o'ta shaffof (ko'k emas) */
 .web-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  padding: 9px 14px; border-radius: 12px;
-  border: 1px solid rgba(125, 211, 252, 0.45);
-  background: rgba(56, 189, 248, 0.22);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 12px rgba(2, 132, 199, 0.18);
-  color: #f0f9ff;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 7px 11px; border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.34), 0 4px 14px rgba(0, 0, 0, 0.16);
+  color: rgba(255, 255, 255, 0.94);
   text-decoration: none;
-  font-size: 14px; font-weight: 600; cursor: pointer;
+  font-size: 13px; font-weight: 600; cursor: pointer;
   transition: background .16s, transform .12s, border-color .16s;
 }
 .web-btn:hover {
-  background: rgba(56, 189, 248, 0.35);
-  border-color: rgba(186, 230, 253, 0.72);
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.38);
 }
-.web-btn:active { transform: scale(0.98); }
-
-/* Rangli tugmalar o'z rangida qoladi */
-.web-btn.primary {
-  background: #2563eb; border-color: #3b82f6; color: #fff;
-  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
-}
-.web-btn.primary:hover { background: #1d4ed8; }
+.web-btn:active { transform: scale(0.96); }
+.web-btn.primary,
 .web-btn.success {
-  background: #16a34a; border-color: #22c55e; color: #fff;
-  box-shadow: 0 4px 14px rgba(22, 163, 74, 0.35);
+  border-color: rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.10);
 }
-.web-btn.success:hover { background: #15803d; }
 .web-btn.danger {
-  background: #dc2626; border-color: #ef4444; color: #fff;
-  box-shadow: 0 4px 14px rgba(220, 38, 38, 0.35);
+  border-color: rgba(252, 165, 165, 0.34);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fecaca;
 }
-.web-btn.danger:hover { background: #b91c1c; }
-.web-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.web-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* Darslar kartochkasi: shaffof yashil oynasimon (Glassmorphism) */
 .card {
@@ -1774,8 +1767,8 @@ h1 { font-size: 21px; margin: 0 0 6px; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.28
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border-radius: 16px;
-  padding: 14px;
-  margin-bottom: 16px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
 }
 .lesson-row {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
@@ -1922,20 +1915,172 @@ body.fs-locked .card {
   backdrop-filter: blur(8px);
   display: none;
 }
-.nav-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
-.nav-btn {
-  background: rgba(56, 189, 248, 0.22);
-  border: 1px solid rgba(125, 211, 252, 0.42);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  color: #f0f9ff; text-decoration: none; padding: 10px 18px;
-  border-radius: 12px; font-weight: 600; cursor: pointer; font-size: 15px;
-  transition: background .15s;
+/* Samsung One UI 9 uslubidagi o'ng vertikal sahifa ustuni + 1 raqamli suzuvchi panelcha */
+.stage-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  position: relative;
 }
-.nav-btn:hover { background: rgba(56, 189, 248, 0.35); }
-.nav-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
-.nav-btn.primary:hover { background: #1d4ed8; }
-.nav-btn:disabled { opacity: 0.4; pointer-events: none; }
+.stage-row .slide-stage {
+  flex: 1;
+  min-width: 0;
+}
+.side-rail-wrap {
+  flex: 0 0 36px;
+  width: 36px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  user-select: none;
+}
+.side-rail {
+  width: 36px;
+  max-height: 78vh;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 3px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.30);
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  touch-action: none;
+  cursor: ns-resize;
+}
+.side-rail::-webkit-scrollbar { display: none; }
+.side-rail .num-btn {
+  flex: 0 0 auto;
+  width: 28px;
+  min-width: 28px;
+  height: 26px;
+  padding: 0;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.78);
+  transition: background .12s, transform .12s, border-color .12s;
+}
+.side-rail .num-btn.active {
+  background: rgba(255, 255, 255, 0.28);
+  border-color: rgba(255, 255, 255, 0.65);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.5), 0 2px 8px rgba(0, 0, 0, 0.22);
+  color: #ffffff;
+  transform: scale(1.06);
+}
+/* Raqamlar ustida/yonida kichik 1 raqamni egallaydigan suzuvchi panelcha (One UI scrubber bubble) */
+.rail-bubble {
+  position: absolute;
+  right: 44px;
+  top: 0;
+  min-width: 40px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.20);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.55), 0 6px 20px rgba(0, 0, 0, 0.30);
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 30;
+  opacity: 0;
+  transform: translateY(-50%) scale(0.82);
+  transition: opacity .15s ease, transform .15s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rail-bubble.visible {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+
+/* Pastki navigatsiya: bir to'g'ri chiziqda, ikki chetda iOS o'ta shaffof aylana tugmalar, o'rtada Boshi/Oxiri */
+.nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: nowrap;
+}
+.nav-circle {
+  flex: 0 0 auto;
+  width: 50px;
+  height: 50px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.42), 0 6px 18px rgba(0, 0, 0, 0.22);
+  color: #ffffff;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform .12s, background .16s, border-color .16s;
+  position: relative;
+  overflow: hidden;
+}
+.nav-circle:hover {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.48);
+}
+.nav-circle:active { transform: scale(0.92); }
+.nav-circle:disabled { opacity: 0.30; pointer-events: none; }
+
+.nav-mid {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+}
+.nav-edge-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 38px;
+  padding: 0 13px;
+  border-radius: 19px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.36), 0 4px 12px rgba(0, 0, 0, 0.16);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  position: relative;
+  overflow: hidden;
+  transition: transform .12s, background .15s;
+}
+.nav-edge-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.nav-edge-btn:active { transform: scale(0.95); }
+.nav-edge-btn:disabled { opacity: 0.35; pointer-events: none; }
 .alert-box {
   background: rgba(15, 34, 58, 0.65);
   border: 1px solid rgba(239, 68, 68, 0.72);
@@ -1944,7 +2089,7 @@ body.fs-locked .card {
   border-radius: 16px;
   padding: 24px; text-align: center; margin-top: 40px;
 }
-.status-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.status-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
 .id-pill {
   display: inline-block;
   background: rgba(15, 23, 42, 0.55);
@@ -2057,11 +2202,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v14';
-const PAGE_CACHE = 'wbot-pages-v14';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v17';
+const PAGE_CACHE = 'wbot-pages-v17';
 const SHELL_ASSETS = [
-  '/static/ui_v14.css',
-  '/static/app_v14.js',
+  '/static/ui_v17.css',
+  '/static/app_v17.js',
   '/manifest.webmanifest'
 ];
 
@@ -2190,7 +2335,7 @@ WEB_APP_JS = r"""(function () {
 
   // Barcha tugmalarga barmoq tekkanda suvli to'lqin effekti
   document.addEventListener('pointerdown', (e) => {
-    const btn = e.target.closest('.web-btn, .nav-btn, .num-btn');
+    const btn = e.target.closest('.web-btn, .nav-btn, .num-btn, .nav-circle, .nav-edge-btn');
     if (btn && !btn.disabled) {
       spawnWaterRipple(e.clientX, e.clientY, btn);
       haptic('light');
@@ -2462,7 +2607,7 @@ WEB_APP_JS = r"""(function () {
     const cached = await getFromPhoneDB(cacheKey);
     if (cached) {
       if (updateBadge) {
-        document.getElementById('cacheStatus').textContent = '⚡ Telefon xotirasidan ochildi (0 KB trafik)';
+        const _csEl = document.getElementById('cacheStatus'); if (_csEl) _csEl.textContent = '⚡ Telefon xotirasidan ochildi (0 KB trafik)';
       }
       return cached;
     }
@@ -2475,7 +2620,7 @@ WEB_APP_JS = r"""(function () {
         if (resp.status === 429) {
           if (updateBadge) {
             const errMsg = await resp.text();
-            document.getElementById('cacheStatus').textContent = '⚠️ ' + (errMsg || 'Kunlik limit tugadi');
+            const _csEl = document.getElementById('cacheStatus'); if (_csEl) _csEl.textContent = '⚠️ ' + (errMsg || 'Kunlik limit tugadi');
           }
           return null;
         }
@@ -2484,14 +2629,14 @@ WEB_APP_JS = r"""(function () {
             const stText = resp.status === 403
               ? '⛔ Ruxsat eskirgan — botdan darsni qayta oching'
               : ('⚠️ Sahifa yuklanmadi (xato: ' + resp.status + ')');
-            document.getElementById('cacheStatus').textContent = stText;
+            const _csEl = document.getElementById('cacheStatus'); if (_csEl) _csEl.textContent = stText;
           }
           return null;
         }
         const blob = await resp.blob();
         await putToPhoneDB(cacheKey, blob);
         if (updateBadge) {
-          document.getElementById('cacheStatus').textContent = '⚡ Server RAMdan yuklandi va telefon keshiga saqlandi';
+          const _csEl = document.getElementById('cacheStatus'); if (_csEl) _csEl.textContent = '⚡ Server RAMdan yuklandi va telefon keshiga saqlandi';
         }
         return blob;
       } catch (e) {
@@ -2672,16 +2817,24 @@ WEB_APP_JS = r"""(function () {
     }
     isInitialLoad = false;
 
-    document.getElementById('headTitle').textContent = DECK_TITLE + ' — Sahifa ' + (curIdx + 1) + ' / ' + SLIDES.length;
+    document.getElementById('headTitle').textContent = DECK_TITLE + ' — ' + (curIdx + 1) + ' / ' + SLIDES.length;
     const fsBadge = document.getElementById('fsPageBadge');
     if (fsBadge) fsBadge.textContent = (curIdx + 1) + ' / ' + SLIDES.length;
-    document.getElementById('captionText').innerHTML = '<strong>' + (curIdx + 1) + ' / ' + SLIDES.length + '</strong> — ' + s.title;
     document.getElementById('prevBtn').disabled = (curIdx <= 0);
     document.getElementById('nextBtn').disabled = (curIdx >= SLIDES.length - 1);
+    const firstBtn = document.getElementById('firstBtn');
+    const lastBtn = document.getElementById('lastBtn');
+    if (firstBtn) firstBtn.disabled = (curIdx <= 0);
+    if (lastBtn) lastBtn.disabled = (curIdx >= SLIDES.length - 1);
 
-    const btns = document.getElementById('numBtns').children;
+    const ribbon = document.getElementById('numBtns');
+    const btns = ribbon.children;
     for (let i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle('active', i === curIdx);
+      const isAct = (i === curIdx);
+      btns[i].classList.toggle('active', isAct);
+      if (isAct && typeof btns[i].scrollIntoView === 'function') {
+        try { btns[i].scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' }); } catch (e) {}
+      }
     }
     const q = '?page=' + curIdx + (TOKEN ? ('&t=' + encodeURIComponent(TOKEN)) : '');
     history.replaceState(null, '', q);
@@ -2703,16 +2856,15 @@ WEB_APP_JS = r"""(function () {
     const btn = document.getElementById('prefetchAllBtn');
     btn.disabled = true;
     for (let i = 0; i < SLIDES.length; i++) {
-      btn.textContent = '📥 Yuklanmoqda: ' + (i + 1) + '/' + SLIDES.length;
+      btn.textContent = '📥 Saqlanmoqda: ' + (i + 1) + '/' + SLIDES.length;
       const ok = await fetchSlideBlob(i, false);
       if (!ok) {
-        btn.textContent = '⚠️ Limitga yetildi (' + i + '/' + SLIDES.length + ')';
+        btn.textContent = '⚠️ Limit (' + i + '/' + SLIDES.length + ')';
         btn.disabled = false;
         return;
       }
     }
-    btn.textContent = '✅ Telefon keshida (' + SLIDES.length + ' bet)';
-    document.getElementById('cacheStatus').textContent = '✅ Barcha sahifalar telefon xotirasida tayyor';
+    btn.textContent = '✅ Saqlandi';
   };
 
   // Sichqoncha g'ildiragi bilan zoom
@@ -2878,6 +3030,81 @@ WEB_APP_JS = r"""(function () {
   });
 
 
+
+  // ===== SAMSUNG ONE UI 9 USLUBIDAGI O'NG VERTIKAL USTUN + 1 RAQAMLI PANELCHA =====
+  const sideRail = document.getElementById('numBtns');
+  const sideRailWrap = document.getElementById('sideRailWrap');
+  const railBubble = document.getElementById('railBubble');
+  if (sideRail && sideRailWrap && railBubble) {
+    let railDragging = false;
+    let bubbleHideTimer = null;
+    let lastScrubIdx = -1;
+
+    function showRailBubble(idx, clientY) {
+      const wrapRect = sideRailWrap.getBoundingClientRect();
+      let relY = clientY - wrapRect.top;
+      relY = Math.max(20, Math.min(wrapRect.height - 20, relY));
+      railBubble.style.top = relY.toFixed(1) + 'px';
+      railBubble.textContent = String(idx + 1);
+      railBubble.classList.add('visible');
+      if (bubbleHideTimer) clearTimeout(bubbleHideTimer);
+    }
+
+    function hideRailBubbleSoon() {
+      if (bubbleHideTimer) clearTimeout(bubbleHideTimer);
+      bubbleHideTimer = setTimeout(() => {
+        railBubble.classList.remove('visible');
+      }, 420);
+    }
+
+    function scrubToClientY(clientY) {
+      if (!SLIDES.length) return;
+      const rect = sideRail.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+      const targetIdx = Math.min(SLIDES.length - 1, Math.floor(ratio * SLIDES.length));
+      showRailBubble(targetIdx, clientY);
+      if (targetIdx !== lastScrubIdx) {
+        lastScrubIdx = targetIdx;
+        haptic('light');
+        if (targetIdx !== curIdx) {
+          window.goPage(targetIdx);
+        }
+      }
+    }
+
+    sideRail.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      railDragging = true;
+      lastScrubIdx = -1;
+      try { sideRail.setPointerCapture(e.pointerId); } catch (err) {}
+      const btn = e.target.closest('.num-btn');
+      if (btn && btn.dataset && btn.dataset.idx !== undefined) {
+        const idx = parseInt(btn.dataset.idx, 10);
+        if (!isNaN(idx)) {
+          lastScrubIdx = idx;
+          showRailBubble(idx, e.clientY);
+          if (idx !== curIdx) window.goPage(idx);
+          return;
+        }
+      }
+      scrubToClientY(e.clientY);
+    });
+
+    sideRail.addEventListener('pointermove', (e) => {
+      if (!railDragging) return;
+      e.preventDefault();
+      scrubToClientY(e.clientY);
+    });
+
+    function endRailDrag() {
+      if (!railDragging) return;
+      railDragging = false;
+      hideRailBubbleSoon();
+    }
+    sideRail.addEventListener('pointerup', endRailDrag);
+    sideRail.addEventListener('pointercancel', endRailDrag);
+  }
+
   window.goPage(curIdx);
 })();
 """
@@ -2894,7 +3121,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v14.css">
+  <link rel="stylesheet" href="/static/ui_v17.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -2954,49 +3181,52 @@ WEB_TEMPLATE = """<!doctype html>
     <div class="action-bar">
       <div class="btn-group">
         {% if token %}
-          <a class="web-btn" href="/?t={{ token }}">📚 Barcha darslar</a>
+          <a class="web-btn" href="/?t={{ token }}">📚 Darslar</a>
         {% endif %}
-        <button type="button" class="web-btn" onclick="goPage(0)">⏮ 1-bet</button>
-        <button type="button" class="web-btn" onclick="goPage({{ total - 1 }})">⏭ Oxirgi bet</button>
-      </div>
-      <div class="btn-group">
-        <button type="button" class="web-btn" id="prefetchAllBtn" onclick="prefetchAllToPhone()">📥 Telefon keshiga saqlash</button>
+        <button type="button" class="web-btn" id="prefetchAllBtn" onclick="prefetchAllToPhone()">📥 Saqlash</button>
         <button type="button" class="web-btn primary" onclick="toggleFullscreen()">⛶ Kattalashtirish</button>
         {% if is_admin %}
-          <button type="button" class="web-btn danger" id="delDeckBtn" onclick="deleteCurrentDeck()">🗑 Darsni o'chirish</button>
+          <button type="button" class="web-btn danger" id="delDeckBtn" onclick="deleteCurrentDeck()">🗑 O'chirish</button>
         {% endif %}
-        <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga qaytish</button>
+        <button type="button" class="web-btn success" onclick="closeMiniApp()">🤖 Botga</button>
       </div>
     </div>
     <div class="card">
       <div class="status-row">
-        <div class="id-pill">🛡 Himoyalangan ko'rish • ID: {{ user_uid }}</div>
-        <div class="cache-pill" id="cacheStatus">⚡ App va telefon xotirasi tayyor</div>
+        <div class="id-pill">🛡 ID: {{ user_uid }}</div>
       </div>
-      <h1 id="headTitle">{{ deck.title }} — Sahifa {{ page_idx + 1 }} / {{ total }}</h1>
-      <div class="num-btns" id="numBtns" style="margin-bottom: 14px;">
-        {% for s in deck.slides %}
-          <button type="button" class="num-btn {% if loop.index0 == page_idx %}active{% endif %}" onclick="goPage({{ loop.index0 }})">{{ loop.index }}</button>
-        {% endfor %}
-      </div>
-      <div class="slide-stage" id="slideStage">
-        <div class="fs-topbar" id="fsTopbar" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
-          <span class="fs-badge" id="fsPageBadge">{{ page_idx + 1 }} / {{ total }}</span>
-          <button type="button" class="fs-close-btn" onclick="toggleFullscreen(false)">✕ Yopish</button>
+      <h1 id="headTitle">{{ deck.title }} — {{ page_idx + 1 }} / {{ total }}</h1>
+      <div class="stage-row">
+        <div class="slide-stage" id="slideStage">
+          <div class="fs-topbar" id="fsTopbar" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
+            <span class="fs-badge" id="fsPageBadge">{{ page_idx + 1 }} / {{ total }}</span>
+            <button type="button" class="fs-close-btn" onclick="toggleFullscreen(false)">✕ Yopish</button>
+          </div>
+          <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
+          <canvas id="slideCanvas" class="viewer-canvas" aria-hidden="true" tabindex="-1"></canvas>
+          <div class="zoom-controls" id="zoomControls" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
+            <button type="button" class="zoom-btn" onclick="zoomStep(-0.5)" title="Uzoqlashtirish">➖</button>
+            <span class="zoom-level" id="zoomLevel">100%</span>
+            <button type="button" class="zoom-btn" onclick="zoomStep(0.5)" title="Yaqinlashtirish">➕</button>
+            <button type="button" class="zoom-btn" onclick="resetZoom()" title="Asl o'lcham">1:1</button>
+          </div>
         </div>
-        <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
-        <canvas id="slideCanvas" class="viewer-canvas" aria-hidden="true" tabindex="-1"></canvas>
-        <div class="zoom-controls" id="zoomControls" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
-          <button type="button" class="zoom-btn" onclick="zoomStep(-0.5)" title="Uzoqlashtirish">➖</button>
-          <span class="zoom-level" id="zoomLevel">100%</span>
-          <button type="button" class="zoom-btn" onclick="zoomStep(0.5)" title="Yaqinlashtirish">➕</button>
-          <button type="button" class="zoom-btn" onclick="resetZoom()" title="Asl o'lcham">1:1</button>
+        <div class="side-rail-wrap" id="sideRailWrap">
+          <div class="rail-bubble" id="railBubble">{{ page_idx + 1 }}</div>
+          <div class="side-rail" id="numBtns" aria-label="Sahifa raqamlari">
+            {% for s in deck.slides %}
+              <button type="button" class="num-btn {% if loop.index0 == page_idx %}active{% endif %}" data-idx="{{ loop.index0 }}" onclick="goPage({{ loop.index0 }})">{{ loop.index }}</button>
+            {% endfor %}
+          </div>
         </div>
       </div>
       <div class="nav-bar">
-        <button type="button" id="prevBtn" class="nav-btn" onclick="stepPage(-1)">⬅️ Oldingi</button>
-        <span id="captionText"><strong>{{ page_idx + 1 }} / {{ total }}</strong> — {{ slide.title }}</span>
-        <button type="button" id="nextBtn" class="nav-btn primary" onclick="stepPage(1)">Keyingi ➡️</button>
+        <button type="button" id="prevBtn" class="nav-circle" onclick="stepPage(-1)" aria-label="Oldingi">‹</button>
+        <div class="nav-mid">
+          <button type="button" id="firstBtn" class="nav-edge-btn" onclick="goPage(0)">⏮ Boshi</button>
+          <button type="button" id="lastBtn" class="nav-edge-btn" onclick="goPage({{ total - 1 }})">Oxiri ⏭</button>
+        </div>
+        <button type="button" id="nextBtn" class="nav-circle" onclick="stepPage(1)" aria-label="Keyingi">›</button>
       </div>
     </div>
     <script>
@@ -3012,7 +3242,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v14.js"></script>
+<script src="/static/app_v17.js"></script>
 </body>
 </html>
 """
@@ -3078,9 +3308,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v14.css")
+@app.route("/static/ui_v17.css")
 def web_ui_css():
-    etag = '"wbot-ui-v14"'
+    etag = '"wbot-ui-v17"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3089,9 +3319,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v14.js")
+@app.route("/static/app_v17.js")
 def web_app_js():
-    etag = '"wbot-app-v14"'
+    etag = '"wbot-app-v17"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
