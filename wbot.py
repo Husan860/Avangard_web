@@ -2171,7 +2171,17 @@ body.fs-locked .card {
   100% { opacity: 0; transform: translateX(65%) skewX(-12deg); }
 }
 /* ===== HAQIQIY SHAFFOF SUV TO'LQINI (CANVAS REFRACTION + GPU) ===== */
-.water-wave-canvas { display: none !important; }
+.water-wave-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 10;
+  opacity: 0;
+  will-change: opacity, transform;
+  transition: opacity 0.16s ease-out;
+}
 .water-wave-canvas.active {
   opacity: 1;
 }
@@ -2215,11 +2225,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18nwnw';
-const PAGE_CACHE = 'wbot-pages-v18nwnw';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18w3';
+const PAGE_CACHE = 'wbot-pages-v18w3';
 const SHELL_ASSETS = [
-  '/static/ui_v18nw.css',
-  '/static/app_v18nw.js',
+  '/static/ui_v18w3.css',
+  '/static/app_v18w3.js',
   '/manifest.webmanifest'
 ];
 
@@ -2331,31 +2341,122 @@ WEB_APP_JS = r"""(function () {
   }
 
   let wobbleTimer = null;
-  function triggerLiquidWobble(stageEl, kind) {
-    if (!stageEl) return;
-    if (typeof waveRafId !== 'undefined' && waveRafId) {
+  let lastNavWaveTs = 0;
+  let waveRafId = null;
+  let waveCanvasEl = null;
+
+  function ensureWaveCanvas(stageEl) {
+    if (!stageEl) return null;
+    if (!waveCanvasEl) {
+      waveCanvasEl = document.createElement('canvas');
+      waveCanvasEl.className = 'water-wave-canvas';
+      stageEl.appendChild(waveCanvasEl);
+    }
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = Math.max(1, stageEl.clientWidth);
+    const h = Math.max(1, stageEl.clientHeight);
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (waveCanvasEl.width !== targetW || waveCanvasEl.height !== targetH) {
+      waveCanvasEl.width = targetW;
+      waveCanvasEl.height = targetH;
+    }
+    return waveCanvasEl;
+  }
+
+  function runWaterWave(stageEl, dir, sustained) {
+    const wc = ensureWaveCanvas(stageEl);
+    if (!wc) return;
+    const ctx = wc.getContext('2d');
+    if (!ctx) return;
+
+    if (waveRafId) {
       cancelAnimationFrame(waveRafId);
       waveRafId = null;
     }
-    if (typeof waveCanvasEl !== 'undefined' && waveCanvasEl) {
-      const ctx = waveCanvasEl.getContext('2d');
-      if (ctx) ctx.clearRect(0, 0, waveCanvasEl.width, waveCanvasEl.height);
-      waveCanvasEl.classList.remove('active');
+
+    const w = wc.width;
+    const h = wc.height;
+    const startTs = performance.now();
+    const duration = sustained ? 950 : 580;
+    wc.classList.add('active');
+
+    function frame(now) {
+      const elapsed = now - startTs;
+      const p = Math.min(1, elapsed / duration);
+      ctx.clearRect(0, 0, w, h);
+
+      // Qator-qator chiziqlarsiz, faqat yumshoq shaffof suvsifat mavjli o'tish
+      const fade = sustained
+        ? (p < 0.15 ? p / 0.15 : (p > 0.8 ? (1 - p) / 0.2 : 1))
+        : Math.sin(p * Math.PI);
+
+      // Keng shaffof suv pardasi (dir < 0 => o'ngdan chapga, dir > 0 => chapdan o'ngga)
+      const bandW = w * 0.62;
+      const travel = w + bandW;
+      const cx = (dir < 0)
+        ? (w + bandW * 0.5 - p * travel)
+        : (-bandW * 0.5 + p * travel);
+
+      const grad = ctx.createLinearGradient(cx - bandW * 0.5, 0, cx + bandW * 0.5, 0);
+      grad.addColorStop(0.0, 'rgba(125, 211, 252, 0)');
+      grad.addColorStop(0.35, 'rgba(186, 230, 253, ' + (0.09 * fade).toFixed(3) + ')');
+      grad.addColorStop(0.55, 'rgba(224, 242, 254, ' + (0.14 * fade).toFixed(3) + ')');
+      grad.addColorStop(0.8, 'rgba(56, 189, 248, ' + (0.07 * fade).toFixed(3) + ')');
+      grad.addColorStop(1.0, 'rgba(125, 211, 252, 0)');
+
+      ctx.save();
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      // Yumshoq halqasimon suv mavji (kichik amplituda, chiziqsiz)
+      const radX = w * (0.28 + p * 0.55);
+      const radY = h * (0.22 + p * 0.42);
+      const rCenterX = (dir < 0) ? (w * (1 - p * 0.65)) : (w * (p * 0.65));
+      const rGrad = ctx.createRadialGradient(rCenterX, h * 0.5, radX * 0.1, rCenterX, h * 0.5, Math.max(radX, radY));
+      rGrad.addColorStop(0.0, 'rgba(255, 255, 255, ' + (0.08 * fade).toFixed(3) + ')');
+      rGrad.addColorStop(0.65, 'rgba(186, 230, 253, ' + (0.05 * fade).toFixed(3) + ')');
+      rGrad.addColorStop(1.0, 'rgba(125, 211, 252, 0)');
+      ctx.fillStyle = rGrad;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+
+      if (p < 1) {
+        waveRafId = requestAnimationFrame(frame);
+      } else {
+        ctx.clearRect(0, 0, w, h);
+        wc.classList.remove('active');
+        waveRafId = null;
+      }
     }
-    stageEl.classList.remove(
-      'liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse',
-      'water-wave-next', 'water-wave-prev', 'water-wave-sustained'
-    );
+
+    waveRafId = requestAnimationFrame(frame);
+  }
+
+  function triggerLiquidWobble(stageEl, kind) {
+    if (!stageEl) return;
+    const now = Date.now();
+    const isRapid = (kind === 'next' || kind === 'prev') && (now - lastNavWaveTs < 480);
+    lastNavWaveTs = now;
+
+    stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
     void stageEl.offsetWidth;
     const cls =
       kind === 'next' ? 'liquid-wobble-next' :
       kind === 'prev' ? 'liquid-wobble-prev' :
       'liquid-zoom-pulse';
     stageEl.classList.add(cls);
+
+    if (kind === 'next') {
+      runWaterWave(stageEl, -1, isRapid); // O'ngga o'tkazsa -> chapga (o'ngdan chapga) to'lqin
+    } else if (kind === 'prev') {
+      runWaterWave(stageEl, 1, isRapid);  // Chapga o'tkazsa -> o'ngga (chapdan o'ngga) to'lqin
+    }
+
     if (wobbleTimer) clearTimeout(wobbleTimer);
     wobbleTimer = setTimeout(() => {
       stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
-    }, 220);
+    }, isRapid ? 980 : 560);
   }
 
   // Barcha tugmalarga barmoq tekkanda suvli to'lqin effekti
@@ -3146,7 +3247,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v18nw.css">
+  <link rel="stylesheet" href="/static/ui_v18w3.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3267,7 +3368,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v18nw.js"></script>
+<script src="/static/app_v18w3.js"></script>
 </body>
 </html>
 """
@@ -3333,9 +3434,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v18nw.css")
+@app.route("/static/ui_v18w3.css")
 def web_ui_css():
-    etag = '"wbot-ui-v18nwnw"'
+    etag = '"wbot-ui-v18w3"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3344,9 +3445,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v18nw.js")
+@app.route("/static/app_v18w3.js")
 def web_app_js():
-    etag = '"wbot-app-v18nwnw"'
+    etag = '"wbot-app-v18w3"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
