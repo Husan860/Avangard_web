@@ -2050,11 +2050,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v3';
-const PAGE_CACHE = 'wbot-pages-v3';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v4';
+const PAGE_CACHE = 'wbot-pages-v4';
 const SHELL_ASSETS = [
-  '/static/ui_v3.css',
-  '/static/app_v3.js',
+  '/static/ui_v4.css',
+  '/static/app_v4.js',
   '/manifest.webmanifest'
 ];
 
@@ -2101,22 +2101,21 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Dars sahifasi HTMLi: bir marta ochilgach telefondan darhol ochiladi (app kabi)
+  // 2. Dars sahifasi HTMLi: Network-First (har doim yangi token bilan ochiladi, oflaynda keshdan)
   if (url.pathname.startsWith('/deck/')) {
     const cacheKey = new Request(url.origin + url.pathname);
     event.respondWith(
       caches.open(PAGE_CACHE).then((cache) =>
-        cache.match(cacheKey).then((cached) => {
-          const networkPromise = fetch(req).then((resp) => {
+        fetch(req)
+          .then((resp) => {
             if (resp && resp.ok && resp.status === 200) {
               cache.put(cacheKey, resp.clone()).catch(() => {});
             } else if (resp && (resp.status === 403 || resp.status === 404)) {
               cache.delete(cacheKey).catch(() => {});
             }
             return resp;
-          }).catch(() => cached);
-          return cached || networkPromise;
-        })
+          })
+          .catch(() => cache.match(cacheKey))
       )
     );
   }
@@ -2449,7 +2448,15 @@ WEB_APP_JS = """(function () {
           }
           return null;
         }
-        if (!resp.ok) return null;
+        if (!resp.ok) {
+          if (updateBadge) {
+            const stText = resp.status === 403
+              ? '⛔ Ruxsat eskirgan — botdan darsni qayta oching'
+              : ('⚠️ Sahifa yuklanmadi (xato: ' + resp.status + ')');
+            document.getElementById('cacheStatus').textContent = stText;
+          }
+          return null;
+        }
         const blob = await resp.blob();
         await putToPhoneDB(cacheKey, blob);
         if (updateBadge) {
@@ -2474,13 +2481,15 @@ WEB_APP_JS = """(function () {
     const canvas = document.getElementById('slideCanvas');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
+    const imgW = currentBmp.naturalWidth || currentBmp.width || 1280;
+    const imgH = currentBmp.naturalHeight || currentBmp.height || 720;
 
-    if (canvas.width !== currentBmp.width || canvas.height !== currentBmp.height) {
-      canvas.width = currentBmp.width;
-      canvas.height = currentBmp.height;
+    if (canvas.width !== imgW || canvas.height !== imgH) {
+      canvas.width = imgW;
+      canvas.height = imgH;
     }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(currentBmp, 0, 0);
+    ctx.drawImage(currentBmp, 0, 0, imgW, imgH);
 
     ctx.save();
     const fontSize = Math.max(24, Math.round(canvas.width / 29));
@@ -2514,12 +2523,38 @@ WEB_APP_JS = """(function () {
     ctx.restore();
   }
 
+  function loadBlobAsImage(blob) {
+    return new Promise((resolve, reject) => {
+      const objUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(img);
+      };
+      img.onerror = (err) => {
+        URL.revokeObjectURL(objUrl);
+        reject(err);
+      };
+      img.src = objUrl;
+    });
+  }
+
   async function drawBlobToCanvas(blob) {
-    const bmp = await createImageBitmap(blob);
-    if (currentBmp) {
+    let drawable = null;
+    if (typeof createImageBitmap === 'function') {
+      try {
+        drawable = await createImageBitmap(blob);
+      } catch (e) {
+        drawable = null;
+      }
+    }
+    if (!drawable) {
+      drawable = await loadBlobAsImage(blob);
+    }
+    if (currentBmp && typeof currentBmp.close === 'function') {
       try { currentBmp.close(); } catch (e) {}
     }
-    currentBmp = bmp;
+    currentBmp = drawable;
     renderCanvasFrame();
   }
 
@@ -2826,7 +2861,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v3.css">
+  <link rel="stylesheet" href="/static/ui_v4.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -2944,7 +2979,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v3.js"></script>
+<script src="/static/app_v4.js"></script>
 </body>
 </html>
 """
@@ -3010,9 +3045,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v3.css")
+@app.route("/static/ui_v4.css")
 def web_ui_css():
-    etag = '"wbot-ui-v3"'
+    etag = '"wbot-ui-v4"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3021,9 +3056,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v3.js")
+@app.route("/static/app_v4.js")
 def web_app_js():
-    etag = '"wbot-app-v3"'
+    etag = '"wbot-app-v4"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
