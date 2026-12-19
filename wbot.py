@@ -1717,15 +1717,6 @@ body {
   background-attachment: fixed;
 }
 .wrap { max-width: 1120px; margin: 0 auto; padding: 10px 12px; }
-.wrap.deck-mode {
-  min-height: 100vh;
-  min-height: 100dvh;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  padding-top: 16px;
-  padding-bottom: max(14px, env(safe-area-inset-bottom));
-}
 @media print {
   body { display: none !important; }
 }
@@ -1737,47 +1728,36 @@ h1 { font-size: 17px; margin: 0 0 8px; line-height: 1.25; text-shadow: 0 1px 6px
 }
 .btn-group { display: flex; flex-wrap: wrap; gap: 6px; }
 
-/* Barcha tugmalar: o'ta shaffof haqiqiy 3D ko'tarilgan shisha (iOS Liquid Glass 3D) */
+/* Barcha tugmalar: eng oxirgi iOS Liquid Glass kabi o'ta shaffof (ko'k emas) */
 .web-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  padding: 7px 12px; border-radius: 15px;
+  padding: 7px 11px; border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.22);
-  border-top: 1px solid rgba(255, 255, 255, 0.56);
-  border-bottom: 1px solid rgba(0, 0, 0, 0.28);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.03) 48%, rgba(255, 255, 255, 0.07) 100%);
-  backdrop-filter: blur(22px) saturate(185%);
-  -webkit-backdrop-filter: blur(22px) saturate(185%);
-  box-shadow:
-    inset 0 1.5px 1px rgba(255, 255, 255, 0.55),
-    inset 0 -2px 3px rgba(0, 0, 0, 0.26),
-    0 8px 20px rgba(0, 0, 0, 0.34),
-    0 2px 5px rgba(0, 0, 0, 0.22);
-  color: rgba(255, 255, 255, 0.96);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.34), 0 4px 14px rgba(0, 0, 0, 0.16);
+  color: rgba(255, 255, 255, 0.94);
   text-decoration: none;
   font-size: 13px; font-weight: 600; cursor: pointer;
-  transition: background .16s, transform .10s, box-shadow .12s, border-color .16s;
+  transition: background .16s, transform .12s, border-color .16s;
 }
 .web-btn:hover {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.06) 50%, rgba(255, 255, 255, 0.11) 100%);
-  border-top-color: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.38);
 }
-.web-btn:active {
-  transform: translateY(1.5px) scale(0.96);
-  box-shadow:
-    inset 0 1px 2px rgba(0, 0, 0, 0.30),
-    0 2px 6px rgba(0, 0, 0, 0.28);
-}
+.web-btn:active { transform: scale(0.96); }
 .web-btn.primary,
 .web-btn.success {
-  border-top-color: rgba(255, 255, 255, 0.60);
+  border-color: rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.10);
 }
 .web-btn.danger {
-  border-color: rgba(252, 165, 165, 0.28);
-  border-top-color: rgba(254, 202, 202, 0.56);
+  border-color: rgba(252, 165, 165, 0.34);
+  background: rgba(255, 255, 255, 0.08);
   color: #fecaca;
 }
-.web-btn:disabled { opacity: 0.50; cursor: not-allowed; }
+.web-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* Darslar kartochkasi: shaffof yashil oynasimon (Glassmorphism) */
 .card {
@@ -2050,19 +2030,12 @@ body.fs-locked .card {
   width: 50px;
   height: 50px;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  border-top: 1px solid rgba(255, 255, 255, 0.62);
-  border-bottom: 1px solid rgba(0, 0, 0, 0.32);
-  background: linear-gradient(170deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.03) 50%, rgba(255, 255, 255, 0.08) 100%);
-  backdrop-filter: blur(22px) saturate(190%);
-  -webkit-backdrop-filter: blur(22px) saturate(190%);
-  box-shadow:
-    inset 0 2px 1.5px rgba(255, 255, 255, 0.58),
-    inset 0 -2.5px 4px rgba(0, 0, 0, 0.28),
-    0 10px 22px rgba(0, 0, 0, 0.38),
-    0 3px 6px rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.42), 0 6px 18px rgba(0, 0, 0, 0.22);
   color: #ffffff;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.40);
   font-size: 24px;
   font-weight: 700;
   line-height: 1;
@@ -2070,21 +2043,16 @@ body.fs-locked .card {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform .10s, background .16s, box-shadow .12s, border-color .16s;
+  transition: transform .12s, background .16s, border-color .16s;
   position: relative;
   overflow: hidden;
 }
 .nav-circle:hover {
-  background: linear-gradient(170deg, rgba(255, 255, 255, 0.26) 0%, rgba(255, 255, 255, 0.06) 50%, rgba(255, 255, 255, 0.12) 100%);
-  border-top-color: rgba(255, 255, 255, 0.78);
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.48);
 }
-.nav-circle:active {
-  transform: translateY(1.5px) scale(0.92);
-  box-shadow:
-    inset 0 1.5px 3px rgba(0, 0, 0, 0.32),
-    0 3px 8px rgba(0, 0, 0, 0.30);
-}
-.nav-circle:disabled { opacity: 0.28; pointer-events: none; }
+.nav-circle:active { transform: scale(0.92); }
+.nav-circle:disabled { opacity: 0.30; pointer-events: none; }
 
 .nav-mid {
   flex: 1;
@@ -2100,38 +2068,24 @@ body.fs-locked .card {
   justify-content: center;
   gap: 4px;
   height: 38px;
-  padding: 0 14px;
+  padding: 0 13px;
   border-radius: 19px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  border-top: 1px solid rgba(255, 255, 255, 0.56);
-  border-bottom: 1px solid rgba(0, 0, 0, 0.28);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.03) 48%, rgba(255, 255, 255, 0.07) 100%);
-  backdrop-filter: blur(22px) saturate(185%);
-  -webkit-backdrop-filter: blur(22px) saturate(185%);
-  box-shadow:
-    inset 0 1.5px 1px rgba(255, 255, 255, 0.54),
-    inset 0 -2px 3px rgba(0, 0, 0, 0.26),
-    0 8px 18px rgba(0, 0, 0, 0.34),
-    0 2px 5px rgba(0, 0, 0, 0.22);
-  color: rgba(255, 255, 255, 0.96);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.36), 0 4px 12px rgba(0, 0, 0, 0.16);
+  color: rgba(255, 255, 255, 0.94);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   position: relative;
   overflow: hidden;
-  transition: transform .10s, background .15s, box-shadow .12s;
+  transition: transform .12s, background .15s;
 }
-.nav-edge-btn:hover {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.06) 50%, rgba(255, 255, 255, 0.11) 100%);
-}
-.nav-edge-btn:active {
-  transform: translateY(1.5px) scale(0.95);
-  box-shadow:
-    inset 0 1px 2px rgba(0, 0, 0, 0.30),
-    0 2px 6px rgba(0, 0, 0, 0.28);
-}
+.nav-edge-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.nav-edge-btn:active { transform: scale(0.95); }
 .nav-edge-btn:disabled { opacity: 0.35; pointer-events: none; }
 .alert-box {
   background: rgba(15, 34, 58, 0.65);
@@ -2157,10 +2111,7 @@ body.fs-locked .card {
   font-size: 12px;
 }
 
-/* ===== SUVLI OYNA (LIQUID GLASS) YO'NALISHLI O'TISH EFFEKTLARI ===== */
-.stage-row {
-  perspective: 1100px;
-}
+/* ===== SUVLI OYNA (LIQUID GLASS RIPPLE & WOBBLE) ANIMATSIYALARI ===== */
 .slide-stage::after {
   content: "";
   position: absolute;
@@ -2171,60 +2122,42 @@ body.fs-locked .card {
   background: linear-gradient(
     115deg,
     transparent 30%,
-    rgba(186, 230, 253, 0.24) 48%,
-    rgba(255, 255, 255, 0.38) 50%,
-    rgba(56, 189, 248, 0.20) 54%,
+    rgba(186, 230, 253, 0.22) 48%,
+    rgba(255, 255, 255, 0.34) 50%,
+    rgba(56, 189, 248, 0.18) 54%,
     transparent 70%
   );
   transform: translateX(-65%) skewX(-12deg);
 }
-/* O'ngga (Keyingi sahifa): o'ngdan 3D sirpanib kirish + o'ngdan chapga moviy-oq nur */
-.slide-stage.liquid-wobble-next {
-  animation: liquidSlideNext 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+.slide-stage.liquid-wobble-next .viewer-canvas,
+.slide-stage.liquid-wobble-prev .viewer-canvas {
+  animation: softCanvasFade 0.18s ease-out;
 }
-.slide-stage.liquid-wobble-next::after {
-  background: linear-gradient(
-    115deg,
-    transparent 28%,
-    rgba(56, 189, 248, 0.22) 46%,
-    rgba(255, 255, 255, 0.42) 50%,
-    rgba(125, 211, 252, 0.24) 54%,
-    transparent 72%
-  );
-  animation: liquidSheenNext 0.44s ease-out;
-}
-/* Chapga (Oldingi sahifa): chapdan teskari 3D burilib kirish + chapdan o'ngga zumrad-oq nur */
-.slide-stage.liquid-wobble-prev {
-  animation: liquidSlidePrev 0.42s cubic-bezier(0.22, 1, 0.36, 1);
-}
-.slide-stage.liquid-wobble-prev::after {
-  background: linear-gradient(
-    65deg,
-    transparent 28%,
-    rgba(110, 231, 183, 0.24) 46%,
-    rgba(255, 255, 255, 0.42) 50%,
-    rgba(52, 211, 153, 0.20) 54%,
-    transparent 72%
-  );
-  animation: liquidSheenPrev 0.44s ease-out;
+@keyframes softCanvasFade {
+  0%   { opacity: 0.78; }
+  100% { opacity: 1; }
 }
 .slide-stage.liquid-zoom-pulse {
   animation: liquidZoomPulse 0.34s cubic-bezier(0.22, 1, 0.36, 1);
 }
+.slide-stage.liquid-wobble-next::after,
+.slide-stage.liquid-wobble-prev::after,
 .slide-stage.liquid-zoom-pulse::after {
-  animation: liquidSheenPrev 0.42s ease-out;
+  animation: liquidSheen 0.46s ease-out;
 }
-@keyframes liquidSlideNext {
-  0%   { transform: translateX(34px) rotateY(-7deg) scale(0.96); opacity: 0.78; }
-  55%  { transform: translateX(-5px) rotateY(1.8deg) scale(1.01); opacity: 1; }
-  82%  { transform: translateX(2px) rotateY(-0.5deg) scale(0.998); }
-  100% { transform: translateX(0) rotateY(0deg) scale(1); opacity: 1; }
+@keyframes liquidWobbleNext {
+  0%   { transform: scale(1, 1) translateX(0); }
+  25%  { transform: scale(0.985, 1.015) translateX(-8px); }
+  55%  { transform: scale(1.01, 0.992) translateX(4px); }
+  80%  { transform: scale(0.997, 1.003) translateX(-1px); }
+  100% { transform: scale(1, 1) translateX(0); }
 }
-@keyframes liquidSlidePrev {
-  0%   { transform: translateX(-34px) rotateY(7deg) scale(0.96); opacity: 0.78; }
-  55%  { transform: translateX(5px) rotateY(-1.8deg) scale(1.01); opacity: 1; }
-  82%  { transform: translateX(-2px) rotateY(0.5deg) scale(0.998); }
-  100% { transform: translateX(0) rotateY(0deg) scale(1); opacity: 1; }
+@keyframes liquidWobblePrev {
+  0%   { transform: scale(1, 1) translateX(0); }
+  25%  { transform: scale(0.985, 1.015) translateX(8px); }
+  55%  { transform: scale(1.01, 0.992) translateX(-4px); }
+  80%  { transform: scale(0.997, 1.003) translateX(1px); }
+  100% { transform: scale(1, 1) translateX(0); }
 }
 @keyframes liquidZoomPulse {
   0%   { transform: scale(1, 1); }
@@ -2232,36 +2165,96 @@ body.fs-locked .card {
   70%  { transform: scale(0.996, 1.005); }
   100% { transform: scale(1, 1); }
 }
-@keyframes liquidSheenNext {
-  0%   { opacity: 0; transform: translateX(65%) skewX(12deg); }
-  35%  { opacity: 0.95; }
-  100% { opacity: 0; transform: translateX(-65%) skewX(12deg); }
-}
-@keyframes liquidSheenPrev {
+@keyframes liquidSheen {
   0%   { opacity: 0; transform: translateX(-65%) skewX(-12deg); }
   35%  { opacity: 0.95; }
   100% { opacity: 0; transform: translateX(65%) skewX(-12deg); }
 }
+/* ===== REALISTIK SUV TO'LQINI (KICHIK AMPLITUDA & TO'LQIN UZUNLIGI, 100% GPU) ===== */
+.slide-stage::after {
+  content: "";
+  position: absolute;
+  inset: -6% -18%;
+  pointer-events: none;
+  z-index: 9;
+  opacity: 0;
+  will-change: transform, opacity;
+  background-repeat: repeat-x;
+  background-size: 92px 100%;
+}
+.slide-stage.water-wave-next::after {
+  background-image:
+    repeating-linear-gradient(
+      -82deg,
+      rgba(255, 255, 255, 0) 0px,
+      rgba(186, 230, 253, 0.08) 8px,
+      rgba(255, 255, 255, 0.20) 14px,
+      rgba(56, 189, 248, 0.06) 22px,
+      rgba(255, 255, 255, 0) 34px
+    );
+  animation: waterWaveRightToLeft 0.52s cubic-bezier(0.22, 0.78, 0.28, 1) forwards;
+}
+.slide-stage.water-wave-prev::after {
+  background-image:
+    repeating-linear-gradient(
+      82deg,
+      rgba(255, 255, 255, 0) 0px,
+      rgba(186, 230, 253, 0.08) 8px,
+      rgba(255, 255, 255, 0.20) 14px,
+      rgba(56, 189, 248, 0.06) 22px,
+      rgba(255, 255, 255, 0) 34px
+    );
+  animation: waterWaveLeftToRight 0.52s cubic-bezier(0.22, 0.78, 0.28, 1) forwards;
+}
+.slide-stage.water-wave-sustained::after {
+  background-image:
+    repeating-linear-gradient(
+      -82deg,
+      rgba(255, 255, 255, 0) 0px,
+      rgba(186, 230, 253, 0.09) 8px,
+      rgba(255, 255, 255, 0.22) 14px,
+      rgba(56, 189, 248, 0.07) 22px,
+      rgba(255, 255, 255, 0) 34px
+    );
+  animation: waterWaveSustained 0.68s linear infinite;
+}
+@keyframes waterWaveRightToLeft {
+  0%   { opacity: 0; transform: translate3d(26%, 0, 0) scaleY(0.992); }
+  20%  { opacity: 0.85; transform: translate3d(10%, 0, 0) scaleY(1.006); }
+  75%  { opacity: 0.55; transform: translate3d(-14%, 0, 0) scaleY(0.996); }
+  100% { opacity: 0; transform: translate3d(-28%, 0, 0) scaleY(1); }
+}
+@keyframes waterWaveLeftToRight {
+  0%   { opacity: 0; transform: translate3d(-26%, 0, 0) scaleY(0.992); }
+  20%  { opacity: 0.85; transform: translate3d(-10%, 0, 0) scaleY(1.006); }
+  75%  { opacity: 0.55; transform: translate3d(14%, 0, 0) scaleY(0.996); }
+  100% { opacity: 0; transform: translate3d(28%, 0, 0) scaleY(1); }
+}
+@keyframes waterWaveSustained {
+  0%   { opacity: 0.72; transform: translate3d(18%, 0, 0) scaleY(1.004); }
+  50%  { opacity: 0.85; transform: translate3d(0%, 0, 0) scaleY(0.996); }
+  100% { opacity: 0.72; transform: translate3d(-18%, 0, 0) scaleY(1.004); }
+}
 .water-ripple {
   position: absolute;
-  width: 22px;
-  height: 22px;
-  margin-left: -11px;
-  margin-top: -11px;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  margin-top: -9px;
   border-radius: 50%;
   pointer-events: none;
   z-index: 18;
-  border: 2px solid rgba(186, 230, 253, 0.72);
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.35) 0%, rgba(56, 189, 248, 0.16) 55%, transparent 75%);
-  box-shadow: 0 0 14px rgba(56, 189, 248, 0.45), inset 0 0 8px rgba(255, 255, 255, 0.35);
-  transform: scale(0.4);
-  opacity: 0.92;
-  animation: waterRippleExpand 0.62s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  border: 1.5px solid rgba(224, 242, 254, 0.55);
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.22) 0%, rgba(186, 230, 253, 0.08) 60%, transparent 80%);
+  transform: translate3d(0, 0, 0) scale(0.45);
+  opacity: 0.78;
+  will-change: transform, opacity;
+  animation: waterRippleExpand 0.55s cubic-bezier(0.22, 0.8, 0.25, 1) forwards;
 }
 @keyframes waterRippleExpand {
-  0%   { transform: scale(0.35); opacity: 0.92; }
-  60%  { opacity: 0.48; }
-  100% { transform: scale(6.8); opacity: 0; }
+  0%   { transform: translate3d(0, 0, 0) scale(0.45); opacity: 0.78; }
+  65%  { opacity: 0.34; }
+  100% { transform: translate3d(0, 0, 0) scale(4.2); opacity: 0; }
 }
 .web-btn, .nav-btn, .num-btn {
   position: relative;
@@ -2282,11 +2275,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v20';
-const PAGE_CACHE = 'wbot-pages-v20';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18w';
+const PAGE_CACHE = 'wbot-pages-v18w';
 const SHELL_ASSETS = [
-  '/static/ui_v20.css',
-  '/static/app_v20.js',
+  '/static/ui_v18w.css',
+  '/static/app_v18w.js',
   '/manifest.webmanifest'
 ];
 
@@ -2398,19 +2391,34 @@ WEB_APP_JS = r"""(function () {
   }
 
   let wobbleTimer = null;
+  let lastNavWaveTs = 0;
   function triggerLiquidWobble(stageEl, kind) {
     if (!stageEl) return;
-    stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
+    const now = Date.now();
+    const isRapid = (kind === 'next' || kind === 'prev') && (now - lastNavWaveTs < 480);
+    lastNavWaveTs = now;
+
+    stageEl.classList.remove(
+      'liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse',
+      'water-wave-next', 'water-wave-prev', 'water-wave-sustained'
+    );
     void stageEl.offsetWidth;
-    const cls =
-      kind === 'next' ? 'liquid-wobble-next' :
-      kind === 'prev' ? 'liquid-wobble-prev' :
-      'liquid-zoom-pulse';
-    stageEl.classList.add(cls);
+
+    if (kind === 'next') {
+      stageEl.classList.add('liquid-wobble-next', isRapid ? 'water-wave-sustained' : 'water-wave-next');
+    } else if (kind === 'prev') {
+      stageEl.classList.add('liquid-wobble-prev', isRapid ? 'water-wave-sustained' : 'water-wave-prev');
+    } else {
+      stageEl.classList.add('liquid-zoom-pulse');
+    }
+
     if (wobbleTimer) clearTimeout(wobbleTimer);
     wobbleTimer = setTimeout(() => {
-      stageEl.classList.remove('liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse');
-    }, 480);
+      stageEl.classList.remove(
+        'liquid-wobble-next', 'liquid-wobble-prev', 'liquid-zoom-pulse',
+        'water-wave-next', 'water-wave-prev', 'water-wave-sustained'
+      );
+    }, isRapid ? 1150 : 560);
   }
 
   // Barcha tugmalarga barmoq tekkanda suvli to'lqin effekti
@@ -3201,10 +3209,10 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v20.css">
+  <link rel="stylesheet" href="/static/ui_v18w.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
-<div class="wrap {% if mode != 'home' and mode != 'denied' %}deck-mode{% endif %}" id="appRoot">
+<div class="wrap" id="appRoot">
   {% if mode == 'denied' %}
     <div class="alert-box">
       <h2>⛔ Kirish cheklangan</h2>
@@ -3322,7 +3330,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v20.js"></script>
+<script src="/static/app_v18w.js"></script>
 </body>
 </html>
 """
@@ -3388,9 +3396,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v20.css")
+@app.route("/static/ui_v18w.css")
 def web_ui_css():
-    etag = '"wbot-ui-v20"'
+    etag = '"wbot-ui-v18w"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3399,9 +3407,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v20.js")
+@app.route("/static/app_v18w.js")
 def web_app_js():
-    etag = '"wbot-app-v20"'
+    etag = '"wbot-app-v18w"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
