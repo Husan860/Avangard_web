@@ -2042,6 +2042,40 @@ body.fs-locked .card {
   position: relative;
   overflow: hidden;
 }
+
+/* ===== SCREENSHOT / PRIVACY SHIELD ===== */
+.privacy-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: rgba(2, 6, 23, 0.98);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  color: #f8fafc;
+  text-align: center;
+  padding: 24px;
+  cursor: pointer;
+}
+.privacy-shield.active {
+  display: flex;
+}
+.privacy-shield-icon {
+  font-size: 38px;
+}
+.privacy-shield-title {
+  font-size: 18px;
+  font-weight: 700;
+}
+.privacy-shield-sub {
+  font-size: 14px;
+  color: #94a3b8;
+}
+
 """
 
 
@@ -2056,11 +2090,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v8';
-const PAGE_CACHE = 'wbot-pages-v8';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v10';
+const PAGE_CACHE = 'wbot-pages-v10';
 const SHELL_ASSETS = [
-  '/static/ui_v8.css',
-  '/static/app_v8.js',
+  '/static/ui_v10.css',
+  '/static/app_v10.js',
   '/manifest.webmanifest'
 ];
 
@@ -2876,6 +2910,66 @@ WEB_APP_JS = r"""(function () {
     if (e.key === '0') window.resetZoom();
   });
 
+
+  // ===== 3. SCREENSHOT / PANEL HIMOYASI (PRIVACY SHIELD) =====
+  const shieldEl = document.getElementById('privacyShield');
+  const isMobileDevice = (
+    ('ontouchstart' in window || navigator.maxTouchPoints > 0) &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '')
+  );
+
+  function activatePrivacyShield() {
+    if (!shieldEl) return;
+    shieldEl.classList.add('active');
+    try {
+      if (canvasEl) canvasEl.style.visibility = 'hidden';
+    } catch (e) {}
+  }
+
+  window.dismissPrivacyShield = function () {
+    if (!shieldEl) return;
+    shieldEl.classList.remove('active');
+    try {
+      if (canvasEl) canvasEl.style.visibility = 'visible';
+    } catch (e) {}
+  };
+
+  // Yuqori panel tushirilganda ekran yopilmaydi (foydalanuvchiga xalaqit bermaslik uchun)
+
+  // Noutbuk va kompyuterda: faqat screenshot tugmalarida yopiladi (PrintScreen, Ctrl+Shift+S, Win/Cmd+Shift+S, Cmd+Shift+3/4/5)
+  function isScreenshotShortcut(e) {
+    const k = (e.key || '').toLowerCase();
+    const code = e.code || '';
+    if (k === 'printscreen' || code === 'PrintScreen' || e.keyCode === 44) return true;
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (k === 's' || code === 'KeyS')) return true;
+    if (e.metaKey && e.shiftKey && ['3', '4', '5', 's'].includes(k)) return true;
+    if ((e.ctrlKey || e.metaKey) && (k === 'p' || code === 'KeyP')) return true;
+    return false;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (isScreenshotShortcut(e)) {
+      e.preventDefault();
+      activatePrivacyShield();
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText('').catch(() => {});
+        }
+      } catch (err) {}
+    }
+  }, true);
+
+  document.addEventListener('keyup', (e) => {
+    if (isScreenshotShortcut(e)) {
+      activatePrivacyShield();
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText('').catch(() => {});
+        }
+      } catch (err) {}
+    }
+  }, true);
+
   window.goPage(curIdx);
 })();
 """
@@ -2886,12 +2980,13 @@ WEB_TEMPLATE = """<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=3">
   <meta name="theme-color" content="#0b2545">
+  <meta name="robots" content="noindex, nofollow, noarchive, noai, noimageai">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v8.css">
+  <link rel="stylesheet" href="/static/ui_v10.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -2982,7 +3077,7 @@ WEB_TEMPLATE = """<!doctype html>
           <button type="button" class="fs-close-btn" onclick="toggleFullscreen(false)">✕ Yopish</button>
         </div>
         <div class="loader-pill" id="loaderPill">Yuklanmoqda...</div>
-        <canvas id="slideCanvas" class="viewer-canvas"></canvas>
+        <canvas id="slideCanvas" class="viewer-canvas" aria-hidden="true" tabindex="-1"></canvas>
         <div class="zoom-controls" id="zoomControls" onclick="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchend="event.stopPropagation()">
           <button type="button" class="zoom-btn" onclick="zoomStep(-0.5)" title="Uzoqlashtirish">➖</button>
           <span class="zoom-level" id="zoomLevel">100%</span>
@@ -3009,7 +3104,12 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v8.js"></script>
+<div id="privacyShield" class="privacy-shield" onclick="dismissPrivacyShield()">
+  <div class="privacy-shield-icon">🛡</div>
+  <div class="privacy-shield-title">Ekran himoyalangan</div>
+  <div class="privacy-shield-sub">Davom etish uchun ekran ustiga bosing</div>
+</div>
+<script src="/static/app_v10.js"></script>
 </body>
 </html>
 """
@@ -3075,9 +3175,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v8.css")
+@app.route("/static/ui_v10.css")
 def web_ui_css():
-    etag = '"wbot-ui-v8"'
+    etag = '"wbot-ui-v10"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3086,9 +3186,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v8.js")
+@app.route("/static/app_v10.js")
 def web_app_js():
-    etag = '"wbot-app-v8"'
+    etag = '"wbot-app-v10"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
@@ -3272,6 +3372,7 @@ def web_img(filename: str):
         return "Not found", 404
     resp = Response(raw, mimetype="image/webp")
     resp.headers["Cache-Control"] = "private, max-age=86400"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow, noai, noimageai"
     return resp
 
 
