@@ -1850,7 +1850,7 @@ body.fs-locked .card {
 }
 .fs-topbar {
   position: absolute;
-  top: calc(max(var(--tg-safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 38px) + 10px);
+  top: calc(max(var(--tg-safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 40px) + max(var(--tg-content-safe-area-inset-top, 0px), 56px) + 8px);
   left: 12px; right: 12px;
   z-index: 20;
   display: none;
@@ -2056,11 +2056,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v7';
-const PAGE_CACHE = 'wbot-pages-v7';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v8';
+const PAGE_CACHE = 'wbot-pages-v8';
 const SHELL_ASSETS = [
-  '/static/ui_v7.css',
-  '/static/app_v7.js',
+  '/static/ui_v8.css',
+  '/static/app_v8.js',
   '/manifest.webmanifest'
 ];
 
@@ -2891,7 +2891,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v7.css">
+  <link rel="stylesheet" href="/static/ui_v8.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3009,7 +3009,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v7.js"></script>
+<script src="/static/app_v8.js"></script>
 </body>
 </html>
 """
@@ -3075,9 +3075,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v7.css")
+@app.route("/static/ui_v8.css")
 def web_ui_css():
-    etag = '"wbot-ui-v7"'
+    etag = '"wbot-ui-v8"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3086,9 +3086,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v7.js")
+@app.route("/static/app_v8.js")
 def web_app_js():
-    etag = '"wbot-app-v7"'
+    etag = '"wbot-app-v8"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
