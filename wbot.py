@@ -2111,24 +2111,8 @@ body.fs-locked .card {
   font-size: 12px;
 }
 
-/* ===== SUVLI OYNA (LIQUID GLASS RIPPLE & WOBBLE) ANIMATSIYALARI ===== */
-.slide-stage::after {
-  content: "";
-  position: absolute;
-  inset: -20%;
-  pointer-events: none;
-  z-index: 8;
-  opacity: 0;
-  background: linear-gradient(
-    115deg,
-    transparent 30%,
-    rgba(186, 230, 253, 0.22) 48%,
-    rgba(255, 255, 255, 0.34) 50%,
-    rgba(56, 189, 248, 0.18) 54%,
-    transparent 70%
-  );
-  transform: translateX(-65%) skewX(-12deg);
-}
+/* ===== SUVLI OYNA (CHIZIQSIZ, CHAQLASHSIZ, YUMSHOQ O'TISH) ===== */
+.slide-stage::after { display: none !important; content: none !important; }
 .slide-stage.liquid-wobble-next .viewer-canvas,
 .slide-stage.liquid-wobble-prev .viewer-canvas {
   animation: softCanvasFade 0.18s ease-out;
@@ -2136,39 +2120,6 @@ body.fs-locked .card {
 @keyframes softCanvasFade {
   0%   { opacity: 0.78; }
   100% { opacity: 1; }
-}
-.slide-stage.liquid-zoom-pulse {
-  animation: liquidZoomPulse 0.34s cubic-bezier(0.22, 1, 0.36, 1);
-}
-.slide-stage.liquid-wobble-next::after,
-.slide-stage.liquid-wobble-prev::after,
-.slide-stage.liquid-zoom-pulse::after {
-  animation: liquidSheen 0.46s ease-out;
-}
-@keyframes liquidWobbleNext {
-  0%   { transform: scale(1, 1) translateX(0); }
-  25%  { transform: scale(0.985, 1.015) translateX(-8px); }
-  55%  { transform: scale(1.01, 0.992) translateX(4px); }
-  80%  { transform: scale(0.997, 1.003) translateX(-1px); }
-  100% { transform: scale(1, 1) translateX(0); }
-}
-@keyframes liquidWobblePrev {
-  0%   { transform: scale(1, 1) translateX(0); }
-  25%  { transform: scale(0.985, 1.015) translateX(8px); }
-  55%  { transform: scale(1.01, 0.992) translateX(-4px); }
-  80%  { transform: scale(0.997, 1.003) translateX(1px); }
-  100% { transform: scale(1, 1) translateX(0); }
-}
-@keyframes liquidZoomPulse {
-  0%   { transform: scale(1, 1); }
-  35%  { transform: scale(1.012, 0.99); }
-  70%  { transform: scale(0.996, 1.005); }
-  100% { transform: scale(1, 1); }
-}
-@keyframes liquidSheen {
-  0%   { opacity: 0; transform: translateX(-65%) skewX(-12deg); }
-  35%  { opacity: 0.95; }
-  100% { opacity: 0; transform: translateX(65%) skewX(-12deg); }
 }
 /* ===== HAQIQIY SHAFFOF SUV TO'LQINI (CANVAS REFRACTION + GPU) ===== */
 .water-wave-canvas {
@@ -2225,11 +2176,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18w3';
-const PAGE_CACHE = 'wbot-pages-v18w3';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18w6';
+const PAGE_CACHE = 'wbot-pages-v18w6';
 const SHELL_ASSETS = [
-  '/static/ui_v18w3.css',
-  '/static/app_v18w3.js',
+  '/static/ui_v18w6.css',
+  '/static/app_v18w6.js',
   '/manifest.webmanifest'
 ];
 
@@ -2378,7 +2329,7 @@ WEB_APP_JS = r"""(function () {
     const w = wc.width;
     const h = wc.height;
     const startTs = performance.now();
-    const duration = sustained ? 950 : 580;
+    const duration = sustained ? 900 : 520;
     wc.classList.add('active');
 
     function frame(now) {
@@ -2386,13 +2337,12 @@ WEB_APP_JS = r"""(function () {
       const p = Math.min(1, elapsed / duration);
       ctx.clearRect(0, 0, w, h);
 
-      // Qator-qator chiziqlarsiz, faqat yumshoq shaffof suvsifat mavjli o'tish
+      // Tabiiy, chaqnashsiz va chiziqlarsiz yengil suv qatlami harakati
       const fade = sustained
-        ? (p < 0.15 ? p / 0.15 : (p > 0.8 ? (1 - p) / 0.2 : 1))
+        ? (p < 0.18 ? p / 0.18 : (p > 0.78 ? (1 - p) / 0.22 : 1))
         : Math.sin(p * Math.PI);
 
-      // Keng shaffof suv pardasi (dir < 0 => o'ngdan chapga, dir > 0 => chapdan o'ngga)
-      const bandW = w * 0.62;
+      const bandW = w * 0.58;
       const travel = w + bandW;
       const cx = (dir < 0)
         ? (w + bandW * 0.5 - p * travel)
@@ -2400,24 +2350,13 @@ WEB_APP_JS = r"""(function () {
 
       const grad = ctx.createLinearGradient(cx - bandW * 0.5, 0, cx + bandW * 0.5, 0);
       grad.addColorStop(0.0, 'rgba(125, 211, 252, 0)');
-      grad.addColorStop(0.35, 'rgba(186, 230, 253, ' + (0.09 * fade).toFixed(3) + ')');
-      grad.addColorStop(0.55, 'rgba(224, 242, 254, ' + (0.14 * fade).toFixed(3) + ')');
-      grad.addColorStop(0.8, 'rgba(56, 189, 248, ' + (0.07 * fade).toFixed(3) + ')');
+      grad.addColorStop(0.38, 'rgba(186, 230, 253, ' + (0.06 * fade).toFixed(3) + ')');
+      grad.addColorStop(0.55, 'rgba(224, 242, 254, ' + (0.09 * fade).toFixed(3) + ')');
+      grad.addColorStop(0.82, 'rgba(56, 189, 248, ' + (0.04 * fade).toFixed(3) + ')');
       grad.addColorStop(1.0, 'rgba(125, 211, 252, 0)');
 
       ctx.save();
       ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-
-      // Yumshoq halqasimon suv mavji (kichik amplituda, chiziqsiz)
-      const radX = w * (0.28 + p * 0.55);
-      const radY = h * (0.22 + p * 0.42);
-      const rCenterX = (dir < 0) ? (w * (1 - p * 0.65)) : (w * (p * 0.65));
-      const rGrad = ctx.createRadialGradient(rCenterX, h * 0.5, radX * 0.1, rCenterX, h * 0.5, Math.max(radX, radY));
-      rGrad.addColorStop(0.0, 'rgba(255, 255, 255, ' + (0.08 * fade).toFixed(3) + ')');
-      rGrad.addColorStop(0.65, 'rgba(186, 230, 253, ' + (0.05 * fade).toFixed(3) + ')');
-      rGrad.addColorStop(1.0, 'rgba(125, 211, 252, 0)');
-      ctx.fillStyle = rGrad;
       ctx.fillRect(0, 0, w, h);
       ctx.restore();
 
@@ -2910,7 +2849,7 @@ WEB_APP_JS = r"""(function () {
     applyTransform();
     if (withRipple) {
       spawnWaterRipple(clientX, clientY, stageEl);
-      triggerLiquidWobble(stageEl, 'zoom');
+      
       haptic('light');
     }
   }
@@ -3011,7 +2950,7 @@ WEB_APP_JS = r"""(function () {
     if (zoomScale > 1.2) {
       window.resetZoom();
       spawnWaterRipple(e.clientX, e.clientY, stageEl);
-      triggerLiquidWobble(stageEl, 'zoom');
+      
     } else {
       zoomAtClientPoint(2.6, e.clientX, e.clientY, true);
     }
@@ -3077,7 +3016,7 @@ WEB_APP_JS = r"""(function () {
         e.preventDefault();
         if (zoomScale > 1.2) {
           window.resetZoom();
-          triggerLiquidWobble(stageEl, 'zoom');
+          
           haptic('light');
         } else {
           zoomAtClientPoint(2.6, t.clientX, t.clientY, true);
@@ -3126,7 +3065,7 @@ WEB_APP_JS = r"""(function () {
     if (pinchActive) {
       if (e.touches.length < 2) {
         pinchActive = false;
-        triggerLiquidWobble(stageEl, 'zoom');
+        
         if (zoomScale <= 1.02) window.resetZoom();
       }
       return;
@@ -3247,7 +3186,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v18w3.css">
+  <link rel="stylesheet" href="/static/ui_v18w6.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3368,7 +3307,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v18w3.js"></script>
+<script src="/static/app_v18w6.js"></script>
 </body>
 </html>
 """
@@ -3434,9 +3373,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v18w3.css")
+@app.route("/static/ui_v18w6.css")
 def web_ui_css():
-    etag = '"wbot-ui-v18w3"'
+    etag = '"wbot-ui-v18w6"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3445,9 +3384,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v18w3.js")
+@app.route("/static/app_v18w6.js")
 def web_app_js():
-    etag = '"wbot-app-v18w3"'
+    etag = '"wbot-app-v18w6"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
