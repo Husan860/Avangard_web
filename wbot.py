@@ -1717,6 +1717,15 @@ body {
   background-attachment: fixed;
 }
 .wrap { max-width: 1120px; margin: 0 auto; padding: 10px 12px; }
+.wrap.deck-mode {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-top: 16px;
+  padding-bottom: max(14px, env(safe-area-inset-bottom));
+}
 @media print {
   body { display: none !important; }
 }
@@ -1728,36 +1737,47 @@ h1 { font-size: 17px; margin: 0 0 8px; line-height: 1.25; text-shadow: 0 1px 6px
 }
 .btn-group { display: flex; flex-wrap: wrap; gap: 6px; }
 
-/* Barcha tugmalar: eng oxirgi iOS Liquid Glass kabi o'ta shaffof (ko'k emas) */
+/* Barcha tugmalar: o'ta shaffof haqiqiy 3D ko'tarilgan shisha (iOS Liquid Glass 3D) */
 .web-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  padding: 7px 11px; border-radius: 14px;
+  padding: 7px 12px; border-radius: 15px;
   border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.34), 0 4px 14px rgba(0, 0, 0, 0.16);
-  color: rgba(255, 255, 255, 0.94);
+  border-top: 1px solid rgba(255, 255, 255, 0.56);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.28);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.03) 48%, rgba(255, 255, 255, 0.07) 100%);
+  backdrop-filter: blur(22px) saturate(185%);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.55),
+    inset 0 -2px 3px rgba(0, 0, 0, 0.26),
+    0 8px 20px rgba(0, 0, 0, 0.34),
+    0 2px 5px rgba(0, 0, 0, 0.22);
+  color: rgba(255, 255, 255, 0.96);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   text-decoration: none;
   font-size: 13px; font-weight: 600; cursor: pointer;
-  transition: background .16s, transform .12s, border-color .16s;
+  transition: background .16s, transform .10s, box-shadow .12s, border-color .16s;
 }
 .web-btn:hover {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.38);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.06) 50%, rgba(255, 255, 255, 0.11) 100%);
+  border-top-color: rgba(255, 255, 255, 0.72);
 }
-.web-btn:active { transform: scale(0.96); }
+.web-btn:active {
+  transform: translateY(1.5px) scale(0.96);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.30),
+    0 2px 6px rgba(0, 0, 0, 0.28);
+}
 .web-btn.primary,
 .web-btn.success {
-  border-color: rgba(255, 255, 255, 0.26);
-  background: rgba(255, 255, 255, 0.10);
+  border-top-color: rgba(255, 255, 255, 0.60);
 }
 .web-btn.danger {
-  border-color: rgba(252, 165, 165, 0.34);
-  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(252, 165, 165, 0.28);
+  border-top-color: rgba(254, 202, 202, 0.56);
   color: #fecaca;
 }
-.web-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.web-btn:disabled { opacity: 0.50; cursor: not-allowed; }
 
 /* Darslar kartochkasi: shaffof yashil oynasimon (Glassmorphism) */
 .card {
@@ -2030,12 +2050,19 @@ body.fs-locked .card {
   width: 50px;
   height: 50px;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  background: rgba(255, 255, 255, 0.09);
-  backdrop-filter: blur(20px) saturate(170%);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
-  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.42), 0 6px 18px rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-top: 1px solid rgba(255, 255, 255, 0.62);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.32);
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.03) 50%, rgba(255, 255, 255, 0.08) 100%);
+  backdrop-filter: blur(22px) saturate(190%);
+  -webkit-backdrop-filter: blur(22px) saturate(190%);
+  box-shadow:
+    inset 0 2px 1.5px rgba(255, 255, 255, 0.58),
+    inset 0 -2.5px 4px rgba(0, 0, 0, 0.28),
+    0 10px 22px rgba(0, 0, 0, 0.38),
+    0 3px 6px rgba(0, 0, 0, 0.24);
   color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.40);
   font-size: 24px;
   font-weight: 700;
   line-height: 1;
@@ -2043,16 +2070,21 @@ body.fs-locked .card {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform .12s, background .16s, border-color .16s;
+  transition: transform .10s, background .16s, box-shadow .12s, border-color .16s;
   position: relative;
   overflow: hidden;
 }
 .nav-circle:hover {
-  background: rgba(255, 255, 255, 0.18);
-  border-color: rgba(255, 255, 255, 0.48);
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.26) 0%, rgba(255, 255, 255, 0.06) 50%, rgba(255, 255, 255, 0.12) 100%);
+  border-top-color: rgba(255, 255, 255, 0.78);
 }
-.nav-circle:active { transform: scale(0.92); }
-.nav-circle:disabled { opacity: 0.30; pointer-events: none; }
+.nav-circle:active {
+  transform: translateY(1.5px) scale(0.92);
+  box-shadow:
+    inset 0 1.5px 3px rgba(0, 0, 0, 0.32),
+    0 3px 8px rgba(0, 0, 0, 0.30);
+}
+.nav-circle:disabled { opacity: 0.28; pointer-events: none; }
 
 .nav-mid {
   flex: 1;
@@ -2068,24 +2100,38 @@ body.fs-locked .card {
   justify-content: center;
   gap: 4px;
   height: 38px;
-  padding: 0 13px;
+  padding: 0 14px;
   border-radius: 19px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.36), 0 4px 12px rgba(0, 0, 0, 0.16);
-  color: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-top: 1px solid rgba(255, 255, 255, 0.56);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.28);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.03) 48%, rgba(255, 255, 255, 0.07) 100%);
+  backdrop-filter: blur(22px) saturate(185%);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.54),
+    inset 0 -2px 3px rgba(0, 0, 0, 0.26),
+    0 8px 18px rgba(0, 0, 0, 0.34),
+    0 2px 5px rgba(0, 0, 0, 0.22);
+  color: rgba(255, 255, 255, 0.96);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   position: relative;
   overflow: hidden;
-  transition: transform .12s, background .15s;
+  transition: transform .10s, background .15s, box-shadow .12s;
 }
-.nav-edge-btn:hover { background: rgba(255, 255, 255, 0.16); }
-.nav-edge-btn:active { transform: scale(0.95); }
+.nav-edge-btn:hover {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.06) 50%, rgba(255, 255, 255, 0.11) 100%);
+}
+.nav-edge-btn:active {
+  transform: translateY(1.5px) scale(0.95);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.30),
+    0 2px 6px rgba(0, 0, 0, 0.28);
+}
 .nav-edge-btn:disabled { opacity: 0.35; pointer-events: none; }
 .alert-box {
   background: rgba(15, 34, 58, 0.65);
@@ -2208,11 +2254,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v18';
-const PAGE_CACHE = 'wbot-pages-v18';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v19';
+const PAGE_CACHE = 'wbot-pages-v19';
 const SHELL_ASSETS = [
-  '/static/ui_v18.css',
-  '/static/app_v18.js',
+  '/static/ui_v19.css',
+  '/static/app_v19.js',
   '/manifest.webmanifest'
 ];
 
@@ -3127,10 +3173,10 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v18.css">
+  <link rel="stylesheet" href="/static/ui_v19.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
-<div class="wrap" id="appRoot">
+<div class="wrap {% if mode != 'home' and mode != 'denied' %}deck-mode{% endif %}" id="appRoot">
   {% if mode == 'denied' %}
     <div class="alert-box">
       <h2>⛔ Kirish cheklangan</h2>
@@ -3248,7 +3294,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v18.js"></script>
+<script src="/static/app_v19.js"></script>
 </body>
 </html>
 """
@@ -3314,9 +3360,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v18.css")
+@app.route("/static/ui_v19.css")
 def web_ui_css():
-    etag = '"wbot-ui-v18"'
+    etag = '"wbot-ui-v19"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3325,9 +3371,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v18.js")
+@app.route("/static/app_v19.js")
 def web_app_js():
-    etag = '"wbot-app-v18"'
+    etag = '"wbot-app-v19"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
