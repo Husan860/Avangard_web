@@ -1843,6 +1843,11 @@ body.fs-locked {
   overflow: hidden !important;
   overscroll-behavior: none !important;
 }
+body.fs-locked .card {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transform: none !important;
+}
 .fs-topbar {
   position: absolute;
   top: 12px; left: 12px; right: 12px;
@@ -2050,11 +2055,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v5';
-const PAGE_CACHE = 'wbot-pages-v5';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v6';
+const PAGE_CACHE = 'wbot-pages-v6';
 const SHELL_ASSETS = [
-  '/static/ui_v5.css',
-  '/static/app_v5.js',
+  '/static/ui_v6.css',
+  '/static/app_v6.js',
   '/manifest.webmanifest'
 ];
 
@@ -2198,16 +2203,35 @@ WEB_APP_JS = r"""(function () {
     }
   };
 
+  let fsPlaceholder = null;
+
+  function restoreStageParent(stage) {
+    if (fsPlaceholder && fsPlaceholder.parentNode) {
+      fsPlaceholder.parentNode.insertBefore(stage, fsPlaceholder);
+      fsPlaceholder.parentNode.removeChild(fsPlaceholder);
+      fsPlaceholder = null;
+    }
+  }
+
   window.toggleFullscreen = function (forceState) {
-    const stage = document.querySelector('.slide-stage');
+    const stage = document.getElementById('slideStage') || document.querySelector('.slide-stage');
     if (!stage) return;
     const isCurrentlyFs = stage.classList.contains('is-fullscreen') || !!document.fullscreenElement;
     const enterFs = (typeof forceState === 'boolean') ? forceState : !isCurrentlyFs;
 
     if (enterFs) {
+      if (stage.parentNode && stage.parentNode !== document.body) {
+        fsPlaceholder = document.createComment('fs-stage-placeholder');
+        stage.parentNode.insertBefore(fsPlaceholder, stage);
+        document.body.appendChild(stage);
+      }
       stage.classList.add('is-fullscreen');
       document.body.classList.add('fs-locked');
       if (typeof window.resetZoom === 'function') window.resetZoom();
+      try {
+        if (tg && typeof tg.requestFullscreen === 'function') tg.requestFullscreen();
+        else if (tg && typeof tg.expand === 'function') tg.expand();
+      } catch (e) {}
       const reqFs = stage.requestFullscreen || stage.webkitRequestFullscreen;
       if (reqFs && !document.fullscreenElement) {
         try {
@@ -2218,7 +2242,11 @@ WEB_APP_JS = r"""(function () {
     } else {
       stage.classList.remove('is-fullscreen');
       document.body.classList.remove('fs-locked');
+      restoreStageParent(stage);
       if (typeof window.resetZoom === 'function') window.resetZoom();
+      try {
+        if (tg && typeof tg.exitFullscreen === 'function') tg.exitFullscreen();
+      } catch (e) {}
       if (document.fullscreenElement) {
         const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
         if (exitFs) {
@@ -2232,11 +2260,12 @@ WEB_APP_JS = r"""(function () {
   };
 
   document.addEventListener('fullscreenchange', () => {
-    const stage = document.querySelector('.slide-stage');
+    const stage = document.getElementById('slideStage') || document.querySelector('.slide-stage');
     if (!stage) return;
     if (!document.fullscreenElement && stage.classList.contains('is-fullscreen')) {
       stage.classList.remove('is-fullscreen');
       document.body.classList.remove('fs-locked');
+      restoreStageParent(stage);
       if (typeof window.resetZoom === 'function') window.resetZoom();
     }
   });
@@ -2861,7 +2890,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v5.css">
+  <link rel="stylesheet" href="/static/ui_v6.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -2979,7 +3008,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v5.js"></script>
+<script src="/static/app_v6.js"></script>
 </body>
 </html>
 """
@@ -3045,9 +3074,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v5.css")
+@app.route("/static/ui_v6.css")
 def web_ui_css():
-    etag = '"wbot-ui-v5"'
+    etag = '"wbot-ui-v6"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3056,9 +3085,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v5.js")
+@app.route("/static/app_v6.js")
 def web_app_js():
-    etag = '"wbot-app-v5"'
+    etag = '"wbot-app-v6"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
