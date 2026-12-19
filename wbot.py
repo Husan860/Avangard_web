@@ -2157,7 +2157,10 @@ body.fs-locked .card {
   font-size: 12px;
 }
 
-/* ===== SUVLI OYNA (LIQUID GLASS RIPPLE & WOBBLE) ANIMATSIYALARI ===== */
+/* ===== SUVLI OYNA (LIQUID GLASS) YO'NALISHLI O'TISH EFFEKTLARI ===== */
+.stage-row {
+  perspective: 1100px;
+}
 .slide-stage::after {
   content: "";
   position: absolute;
@@ -2168,40 +2171,60 @@ body.fs-locked .card {
   background: linear-gradient(
     115deg,
     transparent 30%,
-    rgba(186, 230, 253, 0.22) 48%,
-    rgba(255, 255, 255, 0.34) 50%,
-    rgba(56, 189, 248, 0.18) 54%,
+    rgba(186, 230, 253, 0.24) 48%,
+    rgba(255, 255, 255, 0.38) 50%,
+    rgba(56, 189, 248, 0.20) 54%,
     transparent 70%
   );
   transform: translateX(-65%) skewX(-12deg);
 }
+/* O'ngga (Keyingi sahifa): o'ngdan 3D sirpanib kirish + o'ngdan chapga moviy-oq nur */
 .slide-stage.liquid-wobble-next {
-  animation: liquidWobbleNext 0.44s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: liquidSlideNext 0.42s cubic-bezier(0.22, 1, 0.36, 1);
 }
+.slide-stage.liquid-wobble-next::after {
+  background: linear-gradient(
+    115deg,
+    transparent 28%,
+    rgba(56, 189, 248, 0.22) 46%,
+    rgba(255, 255, 255, 0.42) 50%,
+    rgba(125, 211, 252, 0.24) 54%,
+    transparent 72%
+  );
+  animation: liquidSheenNext 0.44s ease-out;
+}
+/* Chapga (Oldingi sahifa): chapdan teskari 3D burilib kirish + chapdan o'ngga zumrad-oq nur */
 .slide-stage.liquid-wobble-prev {
-  animation: liquidWobblePrev 0.44s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: liquidSlidePrev 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.slide-stage.liquid-wobble-prev::after {
+  background: linear-gradient(
+    65deg,
+    transparent 28%,
+    rgba(110, 231, 183, 0.24) 46%,
+    rgba(255, 255, 255, 0.42) 50%,
+    rgba(52, 211, 153, 0.20) 54%,
+    transparent 72%
+  );
+  animation: liquidSheenPrev 0.44s ease-out;
 }
 .slide-stage.liquid-zoom-pulse {
   animation: liquidZoomPulse 0.34s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.slide-stage.liquid-wobble-next::after,
-.slide-stage.liquid-wobble-prev::after,
 .slide-stage.liquid-zoom-pulse::after {
-  animation: liquidSheen 0.46s ease-out;
+  animation: liquidSheenPrev 0.42s ease-out;
 }
-@keyframes liquidWobbleNext {
-  0%   { transform: scale(1, 1) translateX(0); }
-  25%  { transform: scale(0.985, 1.015) translateX(-8px); }
-  55%  { transform: scale(1.01, 0.992) translateX(4px); }
-  80%  { transform: scale(0.997, 1.003) translateX(-1px); }
-  100% { transform: scale(1, 1) translateX(0); }
+@keyframes liquidSlideNext {
+  0%   { transform: translateX(34px) rotateY(-7deg) scale(0.96); opacity: 0.78; }
+  55%  { transform: translateX(-5px) rotateY(1.8deg) scale(1.01); opacity: 1; }
+  82%  { transform: translateX(2px) rotateY(-0.5deg) scale(0.998); }
+  100% { transform: translateX(0) rotateY(0deg) scale(1); opacity: 1; }
 }
-@keyframes liquidWobblePrev {
-  0%   { transform: scale(1, 1) translateX(0); }
-  25%  { transform: scale(0.985, 1.015) translateX(8px); }
-  55%  { transform: scale(1.01, 0.992) translateX(-4px); }
-  80%  { transform: scale(0.997, 1.003) translateX(1px); }
-  100% { transform: scale(1, 1) translateX(0); }
+@keyframes liquidSlidePrev {
+  0%   { transform: translateX(-34px) rotateY(7deg) scale(0.96); opacity: 0.78; }
+  55%  { transform: translateX(5px) rotateY(-1.8deg) scale(1.01); opacity: 1; }
+  82%  { transform: translateX(-2px) rotateY(0.5deg) scale(0.998); }
+  100% { transform: translateX(0) rotateY(0deg) scale(1); opacity: 1; }
 }
 @keyframes liquidZoomPulse {
   0%   { transform: scale(1, 1); }
@@ -2209,7 +2232,12 @@ body.fs-locked .card {
   70%  { transform: scale(0.996, 1.005); }
   100% { transform: scale(1, 1); }
 }
-@keyframes liquidSheen {
+@keyframes liquidSheenNext {
+  0%   { opacity: 0; transform: translateX(65%) skewX(12deg); }
+  35%  { opacity: 0.95; }
+  100% { opacity: 0; transform: translateX(-65%) skewX(12deg); }
+}
+@keyframes liquidSheenPrev {
   0%   { opacity: 0; transform: translateX(-65%) skewX(-12deg); }
   35%  { opacity: 0.95; }
   100% { opacity: 0; transform: translateX(65%) skewX(-12deg); }
@@ -2254,11 +2282,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v19';
-const PAGE_CACHE = 'wbot-pages-v19';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v20';
+const PAGE_CACHE = 'wbot-pages-v20';
 const SHELL_ASSETS = [
-  '/static/ui_v19.css',
-  '/static/app_v19.js',
+  '/static/ui_v20.css',
+  '/static/app_v20.js',
   '/manifest.webmanifest'
 ];
 
@@ -3173,7 +3201,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v19.css">
+  <link rel="stylesheet" href="/static/ui_v20.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap {% if mode != 'home' and mode != 'denied' %}deck-mode{% endif %}" id="appRoot">
@@ -3294,7 +3322,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v19.js"></script>
+<script src="/static/app_v20.js"></script>
 </body>
 </html>
 """
@@ -3360,9 +3388,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v19.css")
+@app.route("/static/ui_v20.css")
 def web_ui_css():
-    etag = '"wbot-ui-v19"'
+    etag = '"wbot-ui-v20"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3371,9 +3399,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v19.js")
+@app.route("/static/app_v20.js")
 def web_app_js():
-    etag = '"wbot-app-v19"'
+    etag = '"wbot-app-v20"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
