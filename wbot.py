@@ -2050,11 +2050,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v4';
-const PAGE_CACHE = 'wbot-pages-v4';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v5';
+const PAGE_CACHE = 'wbot-pages-v5';
 const SHELL_ASSETS = [
-  '/static/ui_v4.css',
-  '/static/app_v4.js',
+  '/static/ui_v5.css',
+  '/static/app_v5.js',
   '/manifest.webmanifest'
 ];
 
@@ -2122,7 +2122,7 @@ self.addEventListener('fetch', (event) => {
 });
 """
 
-WEB_APP_JS = """(function () {
+WEB_APP_JS = r"""(function () {
   const CFG = window.__WBOT_CFG__ || {};
   const tg = window.Telegram && window.Telegram.WebApp;
 
@@ -2861,7 +2861,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v4.css">
+  <link rel="stylesheet" href="/static/ui_v5.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -2979,7 +2979,7 @@ WEB_TEMPLATE = """<!doctype html>
     </script>
   {% endif %}
 </div>
-<script src="/static/app_v4.js"></script>
+<script src="/static/app_v5.js"></script>
 </body>
 </html>
 """
@@ -3045,9 +3045,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v4.css")
+@app.route("/static/ui_v5.css")
 def web_ui_css():
-    etag = '"wbot-ui-v4"'
+    etag = '"wbot-ui-v5"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3056,9 +3056,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v4.js")
+@app.route("/static/app_v5.js")
 def web_app_js():
-    etag = '"wbot-app-v4"'
+    etag = '"wbot-app-v5"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
