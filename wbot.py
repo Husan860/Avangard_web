@@ -2090,11 +2090,11 @@ WEB_MANIFEST_JSON = """{
 }
 """
 
-WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v10';
-const PAGE_CACHE = 'wbot-pages-v10';
+WEB_SW_JS = """const SHELL_CACHE = 'wbot-shell-v11';
+const PAGE_CACHE = 'wbot-pages-v11';
 const SHELL_ASSETS = [
-  '/static/ui_v10.css',
-  '/static/app_v10.js',
+  '/static/ui_v11.css',
+  '/static/app_v11.js',
   '/manifest.webmanifest'
 ];
 
@@ -2934,9 +2934,14 @@ WEB_APP_JS = r"""(function () {
     } catch (e) {}
   };
 
-  // Yuqori panel tushirilganda ekran yopilmaydi (foydalanuvchiga xalaqit bermaslik uchun)
+  // Yuqori panel va side panelga tegmaydi (foydalanuvchiga xalaqit bermaslik uchun)
 
-  // Noutbuk va kompyuterda: faqat screenshot tugmalarida yopiladi (PrintScreen, Ctrl+Shift+S, Win/Cmd+Shift+S, Cmd+Shift+3/4/5)
+  // Noutbuk va kompyuterda kuchaytirilgan skrinshot himoyasi:
+  // 1) PrintScreen, Ctrl+Shift+S, Win/Cmd+Shift+S, Cmd+Shift+3/4/5, Ctrl+P, DevTools
+  // 2) Win+Shift+S / Snipping Tool tizim darajasida fokusni olib qo'yganda (modifier tugma + 1.2s ichida blur)
+  // Oddiy holatda boshqa oynaga o'tganda ekran YOPILMAYDI.
+  let lastComboModAt = 0;
+
   function isScreenshotShortcut(e) {
     const k = (e.key || '').toLowerCase();
     const code = e.code || '';
@@ -2944,31 +2949,51 @@ WEB_APP_JS = r"""(function () {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && (k === 's' || code === 'KeyS')) return true;
     if (e.metaKey && e.shiftKey && ['3', '4', '5', 's'].includes(k)) return true;
     if ((e.ctrlKey || e.metaKey) && (k === 'p' || code === 'KeyP')) return true;
+    if (k === 'f12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && ['i', 'j', 'c'].includes(k))) return true;
     return false;
   }
 
+  function clearClipboardSafe() {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText('').catch(() => {});
+      }
+    } catch (err) {}
+  }
+
   document.addEventListener('keydown', (e) => {
+    if (!isMobileDevice) {
+      if (e.key === 'Meta' || e.key === 'OS' || (e.shiftKey && (e.metaKey || e.ctrlKey))) {
+        lastComboModAt = Date.now();
+      }
+    }
     if (isScreenshotShortcut(e)) {
       e.preventDefault();
       activatePrivacyShield();
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          navigator.clipboard.writeText('').catch(() => {});
-        }
-      } catch (err) {}
+      clearClipboardSafe();
     }
   }, true);
 
   document.addEventListener('keyup', (e) => {
     if (isScreenshotShortcut(e)) {
       activatePrivacyShield();
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          navigator.clipboard.writeText('').catch(() => {});
-        }
-      } catch (err) {}
+      clearClipboardSafe();
     }
   }, true);
+
+  if (!isMobileDevice) {
+    window.addEventListener('blur', () => {
+      // Faqat Win/Cmd/Ctrl+Shift bosilgandan darhol keyin (Snipping Tool / Screenshot) yopiladi
+      if (Date.now() - lastComboModAt < 1300) {
+        activatePrivacyShield();
+        clearClipboardSafe();
+      }
+    });
+  }
+
+  // Nusxa olish (copy/cut) va chop etish (beforeprint) da darhol yopish
+  document.addEventListener('copy', (e) => { e.preventDefault(); activatePrivacyShield(); });
+  window.addEventListener('beforeprint', () => { activatePrivacyShield(); });
 
   window.goPage(curIdx);
 })();
@@ -2986,7 +3011,7 @@ WEB_TEMPLATE = """<!doctype html>
   <title>Darslar — Tezkor Sahifa Ko'ruvchi</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/ui_v10.css">
+  <link rel="stylesheet" href="/static/ui_v11.css">
 </head>
 <body oncontextmenu="return false;" ondragstart="return false;" onselectstart="return false;">
 <div class="wrap" id="appRoot">
@@ -3109,7 +3134,7 @@ WEB_TEMPLATE = """<!doctype html>
   <div class="privacy-shield-title">Ekran himoyalangan</div>
   <div class="privacy-shield-sub">Davom etish uchun ekran ustiga bosing</div>
 </div>
-<script src="/static/app_v10.js"></script>
+<script src="/static/app_v11.js"></script>
 </body>
 </html>
 """
@@ -3175,9 +3200,9 @@ def authorize_web_user(token: str, tg_id_hint: int = 0):
     return u, ""
 
 
-@app.route("/static/ui_v10.css")
+@app.route("/static/ui_v11.css")
 def web_ui_css():
-    etag = '"wbot-ui-v10"'
+    etag = '"wbot-ui-v11"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_UI_CSS, mimetype="text/css; charset=utf-8")
@@ -3186,9 +3211,9 @@ def web_ui_css():
     return resp
 
 
-@app.route("/static/app_v10.js")
+@app.route("/static/app_v11.js")
 def web_app_js():
-    etag = '"wbot-app-v10"'
+    etag = '"wbot-app-v11"'
     if request.headers.get("If-None-Match") == etag:
         return Response(status=304)
     resp = Response(WEB_APP_JS, mimetype="application/javascript; charset=utf-8")
